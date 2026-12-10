@@ -1,0 +1,16 @@
+services:
+  vms-scheduler:
+    build:
+      context: .
+      target: runtime
+    env_file:
+      - .env
+    environment:
+      DATABASE_GRPC_ADDR: ${DATABASE_GRPC_ADDR:?set DATABASE_GRPC_ADDR in .env}
+      ENGINE_GRPC_ADDR: ${ENGINE_GRPC_ADDR:?set ENGINE_GRPC_ADDR in .env}
+      RABBITMQ_URL: ${RABBITMQ_URL:?set RABBITMQ_URL in .env}
+      MEDIA_BASE_PATH: /data/media
+    ports:
+      - "127.0.0.1:${SCHEDULER_HTTP_HOST_PORT:-8091}:8091"
+    volumes:
+      - ${MEDIA_HOST_PATH:-./media}:/data/media

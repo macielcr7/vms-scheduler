@@ -1,0 +1,104 @@
+services:
+  mysql:
+    image: mysql:8.0
+    command: ["--default-authentication-plugin=mysql_native_password", "--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${SMOKE_ROOT_PASSWORD:?required}
+      MYSQL_DATABASE: scheduler_smoke
+      MYSQL_USER: scheduler_smoke
+      MYSQL_PASSWORD: ${SMOKE_DATABASE_PASSWORD:?required}
+    volumes:
+      - database:/var/lib/mysql
+      - media:/data/media
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_ROOT_PASSWORD\" mysqladmin ping --protocol=TCP --host=127.0.0.1 --user=root --silent"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+      start_period: 30s
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    environment:
+      RABBITMQ_DEFAULT_USER: scheduler_smoke
+      RABBITMQ_DEFAULT_PASS: ${SMOKE_RABBIT_PASSWORD:?required}
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  media-init:
+    image: mysql:8.0
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["mkdir -p /data/media/smoke && chown -R 65532:65532 /data/media"]
+    volumes:
+      - media:/data/media
+
+  migrate:
+    build:
+      context: https://github.com/macielcr7/vms-database.git#a8ba7aad55e7da18cf228e89d1d866d275c2911a
+      dockerfile: Dockerfile.migrate
+    depends_on:
+      mysql:
+        condition: service_healthy
+    command:
+      - -path=/migrations
+      - -database=mysql://scheduler_smoke:${SMOKE_DATABASE_PASSWORD:?required}@tcp(mysql:3306)/scheduler_smoke?multiStatements=true
+      - up
+
+  database:
+    build:
+      context: https://github.com/macielcr7/vms-database.git#a8ba7aad55e7da18cf228e89d1d866d275c2911a
+      target: runtime
+    environment:
+      MYSQL_DSN: scheduler_smoke:${SMOKE_DATABASE_PASSWORD:?required}@tcp(mysql:3306)/scheduler_smoke?parseTime=true
+      GRPC_PORT: "50051"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  engine-stub:
+    build:
+      context: ../..
+      target: smoke-engine
+    environment:
+      RABBITMQ_URL: amqp://scheduler_smoke:${SMOKE_RABBIT_PASSWORD:?required}@rabbitmq:5672/
+    volumes:
+      - media:/data/media
+    depends_on:
+      media-init:
+        condition: service_completed_successfully
+
+  scheduler:
+    build:
+      context: ../..
+      target: runtime
+    environment:
+      DATABASE_GRPC_ADDR: database:50051
+      ENGINE_GRPC_ADDR: engine-stub:50052
+      RABBITMQ_URL: amqp://scheduler_smoke:${SMOKE_RABBIT_PASSWORD:?required}@rabbitmq:5672/
+      MEDIA_BASE_PATH: /data/media
+      ENGINE_ROUTING_MODE: single
+      SCHEDULER_COORDINATION_MODE: standalone
+      SCHEDULER_PERIOD_RECORDING_ENABLED: "false"
+      SCHEDULER_DUE_SCAN_SCHEDULE: "@every 2s"
+      SCHEDULER_RECONCILE_SCHEDULE: "@every 2s"
+      SCHEDULER_CLEANUP_SCHEDULE: "@every 2s"
+      DEPS_TIMEOUT: 2s
+    volumes:
+      - media:/data/media
+    depends_on:
+      database:
+        condition: service_started
+      engine-stub:
+        condition: service_started
+      rabbitmq:
+        condition: service_healthy
+      media-init:
+        condition: service_completed_successfully
+
+volumes:
+  database:
+  media:
