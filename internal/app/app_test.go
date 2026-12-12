@@ -2,13 +2,16 @@ package app
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"testing"
+	"time"
 
 	usecaseconversionreconcile "github.com/macielcr7/vms-scheduler/internal/application/usecase/scheduler/conversion_reconcile"
 	usecasedevicehealthsnapshot "github.com/macielcr7/vms-scheduler/internal/application/usecase/scheduler/device_health_snapshot"
 	usecaseenginerebalance "github.com/macielcr7/vms-scheduler/internal/application/usecase/scheduler/engine_rebalance"
+	usecaseperiodrecording "github.com/macielcr7/vms-scheduler/internal/application/usecase/scheduler/period_recording"
 	usecaseperiodrecordingenqueue "github.com/macielcr7/vms-scheduler/internal/application/usecase/scheduler/period_recording_enqueue"
 	usecaserunrecordingschedule "github.com/macielcr7/vms-scheduler/internal/application/usecase/scheduler/recording_schedule"
 	usecaseretentioncleanup "github.com/macielcr7/vms-scheduler/internal/application/usecase/scheduler/retention_cleanup"
@@ -21,6 +24,46 @@ func TestRun_Shutdown(t *testing.T) {
 	cancel()
 	if err := Run(ctx, config.Config{HTTPPort: 18091}); err != nil {
 		t.Fatalf("Run() err=%v", err)
+	}
+}
+
+type blockedShutdownComponent struct {
+	started chan struct{}
+	finish  chan struct{}
+}
+
+func (c blockedShutdownComponent) Name() string { return "blocked" }
+
+func (c blockedShutdownComponent) Run(context.Context) error {
+	close(c.started)
+	<-c.finish
+	return nil
+}
+
+func TestAppShutdownClosesWithinBudget(t *testing.T) {
+	component := blockedShutdownComponent{started: make(chan struct{}), finish: make(chan struct{})}
+	t.Cleanup(func() { close(component.finish) })
+	app, err := New(config.Config{ShutdownTimeout: 25 * time.Millisecond}, slog.Default(), http.NewServeMux(), component)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- app.Run(ctx) }()
+	select {
+	case <-component.started:
+	case <-time.After(time.Second):
+		t.Fatal("the component did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("app shutdown returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("app shutdown exceeded its budget")
 	}
 }
 
@@ -55,9 +98,11 @@ func TestBuildCronJobs_ConfiguresRetentionCleanupToSkipOverlap(t *testing.T) {
 		usecaserunrecordingschedule.RunDueSchedules{},
 		usecasedevicehealthsnapshot.RunDeviceHealthSnapshotCapture{},
 		usecaseperiodrecordingenqueue.RunPendingPeriodRecordings{},
+		usecaseperiodrecording.RunReleasedPeriodRecordings{},
 		usecaseconversionreconcile.RunConversionReconcile{},
 		usecaseretentioncleanup.RunRetentionCleanup{},
 		usecaseenginerebalance.RunEngineRebalanceAnalysis{},
+		nil,
 	)
 
 	for _, job := range jobs {

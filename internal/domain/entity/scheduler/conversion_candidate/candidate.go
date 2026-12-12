@@ -15,6 +15,7 @@ type Candidate struct {
 	MediaType            string
 	MediaID              uint64
 	SourceFilePath       string
+	SourceFrameRate      string
 	TargetFilePath       string
 	ConversionStatus     string
 	ConversionGeneration uint64

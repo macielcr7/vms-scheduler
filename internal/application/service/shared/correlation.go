@@ -29,11 +29,3 @@ func CorrelationIDFromContext(ctx context.Context) string {
 	}
 	return ""
 }
-
-func DetachContext(ctx context.Context) context.Context {
-	detached := context.Background()
-	if correlationID := CorrelationIDFromContext(ctx); correlationID != "" {
-		detached = WithCorrelationID(detached, correlationID)
-	}
-	return detached
-}

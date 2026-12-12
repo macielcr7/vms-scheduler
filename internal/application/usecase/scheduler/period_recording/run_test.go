@@ -7,239 +7,220 @@ import (
 	"time"
 
 	requestcontext "github.com/macielcr7/vms-scheduler/internal/domain/entity/common/request_context"
-	cleanupcandidate "github.com/macielcr7/vms-scheduler/internal/domain/entity/scheduler/cleanup_candidate"
-	conversioncandidate "github.com/macielcr7/vms-scheduler/internal/domain/entity/scheduler/conversion_candidate"
-	periodrecordingentity "github.com/macielcr7/vms-scheduler/internal/domain/entity/scheduler/period_recording"
-	recordingentity "github.com/macielcr7/vms-scheduler/internal/domain/entity/scheduler/recording"
-	replaysessionentity "github.com/macielcr7/vms-scheduler/internal/domain/entity/scheduler/replay_session"
+	periodrecording "github.com/macielcr7/vms-scheduler/internal/domain/entity/scheduler/period_recording"
 	runtimeentity "github.com/macielcr7/vms-scheduler/internal/domain/entity/scheduler/runtime"
-	idempotencyrepo "github.com/macielcr7/vms-scheduler/internal/domain/repository/idempotency"
-	schedulerrepo "github.com/macielcr7/vms-scheduler/internal/domain/repository/scheduler"
-	schedulersvc "github.com/macielcr7/vms-scheduler/internal/domain/service/scheduler"
+	repo "github.com/macielcr7/vms-scheduler/internal/domain/repository/scheduler"
+	svc "github.com/macielcr7/vms-scheduler/internal/domain/service/scheduler"
 )
 
-type fakeCatalog struct {
-	dvr    runtimeentity.Dvr
-	camera runtimeentity.Camera
-	err    error
+type runFake struct {
+	item       repo.PeriodRun
+	ids        []uint64
+	claimedIDs []uint64
+	owners     []string
+	finishes   []bool
+	finishOK   bool
+	markFails  bool
+	marks      []string
+	messages   []string
+	ttl        uint32
 }
 
-func (f fakeCatalog) ListActiveDvrs(context.Context, requestcontext.RequestContext) ([]runtimeentity.Dvr, error) {
-	return nil, nil
+func (f *runFake) ListDuePeriodRuns(context.Context, requestcontext.RequestContext, uint32) (repo.DuePeriodRuns, error) {
+	return repo.DuePeriodRuns{IDs: f.ids}, nil
 }
-
-func (f fakeCatalog) ListCamerasByDvr(context.Context, requestcontext.RequestContext, uint64) ([]runtimeentity.Camera, error) {
-	return nil, nil
+func (*runFake) SchedulePeriodRun(context.Context, requestcontext.RequestContext, uint64) (bool, error) {
+	panic("unexpected")
 }
-
-func (f fakeCatalog) GetDvrRuntime(context.Context, requestcontext.RequestContext, uint64) (runtimeentity.Dvr, error) {
-	return f.dvr, f.err
+func (f *runFake) ClaimPeriodRun(_ context.Context, _ requestcontext.RequestContext, id uint64, owner string, ttl uint32) (repo.PeriodRun, error) {
+	f.ttl = ttl
+	f.claimedIDs = append(f.claimedIDs, id)
+	f.owners = append(f.owners, owner)
+	return f.item, nil
 }
-
-func (f fakeCatalog) GetCamera(context.Context, requestcontext.RequestContext, uint64) (runtimeentity.Camera, error) {
-	return f.camera, f.err
-}
-
-type fakeMedia struct {
-	items                []periodrecordingentity.PeriodRecording
-	replay               replaysessionentity.ReplaySession
-	listErr              error
-	createReplayErr      error
-	updatePeriodErr      error
-	updateReplayErr      error
-	updatePeriodCalls    []schedulerrepo.PeriodRecordingUpdateStatusPatch
-	updateReplayCalls    []string
-	lastUpdatedRecording uint64
-	lastUpdatedReplay    uint64
-}
-
-func (f *fakeMedia) CreateScheduledRecording(context.Context, requestcontext.RequestContext, schedulerrepo.CreateScheduledRecordingInput) (recordingentity.Recording, error) {
-	panic("unexpected call")
-}
-
-func (f *fakeMedia) UpdateRecordingStatus(context.Context, requestcontext.RequestContext, uint64, string) error {
-	panic("unexpected call")
-}
-
-func (f *fakeMedia) CreateReplaySession(context.Context, requestcontext.RequestContext, uint64, uint64, uint64, time.Time, time.Time, string) (replaysessionentity.ReplaySession, error) {
-	if f.createReplayErr != nil {
-		return replaysessionentity.ReplaySession{}, f.createReplayErr
+func (f *runFake) FinishPeriodRun(_ context.Context, _ requestcontext.RequestContext, _ uint64, owner string, replayID uint64, failed, markAttempt bool, message string) (bool, error) {
+	if replayID != f.item.ReplaySessionID {
+		panic("wrong replay")
 	}
-	return f.replay, nil
-}
-
-func (f *fakeMedia) UpdateReplaySessionStatus(_ context.Context, _ requestcontext.RequestContext, replaySessionID uint64, status string, _ string) error {
-	f.lastUpdatedReplay = replaySessionID
-	f.updateReplayCalls = append(f.updateReplayCalls, status)
-	return f.updateReplayErr
-}
-
-func (f *fakeMedia) ListReleasedPeriodRecordings(context.Context, requestcontext.RequestContext, time.Time, uint32) ([]periodrecordingentity.PeriodRecording, error) {
-	return append([]periodrecordingentity.PeriodRecording(nil), f.items...), f.listErr
-}
-
-func (f *fakeMedia) ListPendingPeriodRecordings(context.Context, requestcontext.RequestContext, uint32) ([]periodrecordingentity.PeriodRecording, error) {
-	return nil, nil
-}
-
-func (f *fakeMedia) GetPeriodRecording(context.Context, requestcontext.RequestContext, uint64) (periodrecordingentity.PeriodRecording, error) {
-	if len(f.items) == 0 {
-		return periodrecordingentity.PeriodRecording{}, nil
+	if owner != f.owners[len(f.owners)-1] {
+		panic("wrong owner")
 	}
-	return f.items[0], nil
-}
-
-func (f *fakeMedia) UpdatePeriodRecordingStatus(_ context.Context, _ requestcontext.RequestContext, periodRecordingID uint64, patch schedulerrepo.PeriodRecordingUpdateStatusPatch) (bool, error) {
-	f.lastUpdatedRecording = periodRecordingID
-	f.updatePeriodCalls = append(f.updatePeriodCalls, patch)
-	if f.updatePeriodErr != nil {
-		return false, f.updatePeriodErr
+	if markAttempt {
+		f.marks = append(f.marks, message)
+		if f.markFails {
+			return false, nil
+		}
+		f.item.ReplayProvenUnstarted = false
+		return f.finishOK, nil
 	}
-	return true, nil
+	f.finishes = append(f.finishes, failed)
+	f.messages = append(f.messages, message)
+	return f.finishOK, nil
 }
 
-func (f *fakeMedia) ListPendingConversion(context.Context, requestcontext.RequestContext, []string, uint32) ([]conversioncandidate.Candidate, error) {
-	panic("unexpected call")
+type catalogFake struct {
+	repo.CatalogRepository
+	camera *runtimeentity.Camera
 }
 
-func (f *fakeMedia) MarkConversionQueued(context.Context, requestcontext.RequestContext, conversioncandidate.Candidate) error {
-	panic("unexpected call")
+func (catalogFake) GetDvrRuntime(context.Context, requestcontext.RequestContext, uint64) (runtimeentity.Dvr, error) {
+	return runtimeentity.Dvr{ID: 5}, nil
 }
-
-func (f *fakeMedia) ListExpired(context.Context, requestcontext.RequestContext, time.Time, uint32, uint32) ([]cleanupcandidate.Candidate, error) {
-	panic("unexpected call")
-}
-
-func (f *fakeMedia) DeleteMedia(context.Context, requestcontext.RequestContext, string, uint64) error {
-	panic("unexpected call")
-}
-
-type fakeEngine struct {
-	accepted bool
-	message  string
-	err      error
-	input    schedulersvc.DownloadReplayInput
-}
-
-func (f *fakeEngine) StartRecord(context.Context, requestcontext.RequestContext, schedulersvc.StartRecordInput) (bool, string, uint64, error) {
-	panic("unexpected call")
-}
-
-func (f *fakeEngine) DownloadReplay(_ context.Context, _ requestcontext.RequestContext, in schedulersvc.DownloadReplayInput) (bool, string, uint64, error) {
-	f.input = in
-	return f.accepted, f.message, in.ReplaySessionID, f.err
-}
-
-type fakeIdempotency struct{}
-
-func (fakeIdempotency) AcquireIdempotencyKey(context.Context, requestcontext.RequestContext, string, string, string, uint32) (idempotencyrepo.AcquireStatus, map[string]any, error) {
-	return idempotencyrepo.AcquireStatusAcquired, nil, nil
-}
-
-func (fakeIdempotency) CompleteIdempotencyKey(context.Context, requestcontext.RequestContext, string, string, map[string]any) error {
-	return nil
-}
-
-func (fakeIdempotency) FailIdempotencyKey(context.Context, requestcontext.RequestContext, string, string, string) error {
-	return nil
-}
-
-func (fakeIdempotency) ReleaseIdempotencyKey(context.Context, requestcontext.RequestContext, string, string, string) error {
-	return nil
-}
-
-func TestRunReleasedPeriodRecordings_StartsReplayAndCompletesRequest(t *testing.T) {
-	t.Parallel()
-
-	media := &fakeMedia{
-		items: []periodrecordingentity.PeriodRecording{{
-			ID:        11,
-			DvrID:     5,
-			CameraID:  7,
-			UserID:    9,
-			StartTime: time.Date(2026, 3, 20, 11, 58, 0, 0, time.UTC),
-			EndTime:   time.Date(2026, 3, 20, 12, 4, 0, 0, time.UTC),
-			ReleaseAt: time.Date(2026, 3, 20, 12, 4, 59, 0, time.UTC),
-			Status:    "scheduled",
-		}},
-		replay: replaysessionentity.ReplaySession{ID: 33, FilePath: "replays/33.dav"},
+func (f catalogFake) GetCamera(context.Context, requestcontext.RequestContext, uint64) (runtimeentity.Camera, error) {
+	if f.camera != nil {
+		return *f.camera, nil
 	}
-	engine := &fakeEngine{accepted: true, message: "ok"}
-	uc := RunReleasedPeriodRecordings{
-		Catalog: fakeCatalog{
-			dvr: runtimeentity.Dvr{ID: 5, IPAddress: "10.0.0.5"},
-			camera: runtimeentity.Camera{
-				ID:               7,
-				DvrID:            5,
-				Channel:          4,
-				StreamType:       "main",
-				Status:           "active",
-				RecordingEnabled: true,
-			},
-		},
-		Media:       media,
-		Engine:      engine,
-		Idempotency: fakeIdempotency{},
-	}
+	return runtimeentity.Camera{ID: 7, DvrID: 5, Status: "active", RecordingEnabled: true}, nil
+}
 
-	out, err := uc.Execute(context.Background(), RunInput{Now: time.Date(2026, 3, 20, 12, 5, 0, 0, time.UTC)})
+type engineFake struct {
+	inputs     []svc.DownloadReplayInput
+	err        error
+	accepted   bool
+	message    string
+	onDownload func()
+}
+
+func (*engineFake) StartRecord(context.Context, requestcontext.RequestContext, svc.StartRecordInput) (bool, string, uint64, error) {
+	panic("unexpected")
+}
+func (e *engineFake) DownloadReplay(_ context.Context, _ requestcontext.RequestContext, in svc.DownloadReplayInput) (bool, string, uint64, error) {
+	if e.onDownload != nil {
+		e.onDownload()
+	}
+	e.inputs = append(e.inputs, in)
+	return e.accepted, e.message, in.ReplaySessionID, e.err
+}
+func claimed() repo.PeriodRun {
+	return repo.PeriodRun{Acquired: true, ReplayProofSupported: true, ReplayProvenUnstarted: true, ReplayStatus: "pending", ReplayFilePath: "replays/33.dav", PeriodRecording: periodrecording.PeriodRecording{ID: 11, DvrID: 5, CameraID: 7, ReplaySessionID: 33, Status: "processing", StartTime: time.Now(), EndTime: time.Now().Add(time.Minute)}}
+}
+
+func TestRetryAfterAmbiguousEngineResultReusesReplay(t *testing.T) {
+	runs := &runFake{item: claimed(), finishOK: true}
+	engine := &engineFake{err: context.DeadlineExceeded}
+	engine.onDownload = func() {
+		if len(runs.marks) == 0 || runs.item.ReplayProvenUnstarted {
+			t.Fatal("engine called before durable attempt")
+		}
+	}
+	uc := RunReleasedPeriodRecordings{Runs: runs, Catalog: catalogFake{}, Engine: engine}
+	if err := uc.ExecuteByID(context.Background(), 11); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("first error %v", err)
+	}
+	if len(runs.finishes) != 0 || len(runs.marks) != 2 || runs.marks[1] != "engine_attempt_uncertain: engine_response_unknown" {
+		t.Fatalf("ambiguous result finalized or reason lost: finishes=%v marks=%v", runs.finishes, runs.marks)
+	}
+	// This represents redelivery after the database lease has expired.
+	engine.err = nil
+	engine.accepted = true
+	if err := uc.ExecuteByID(context.Background(), 11); err != nil {
+		t.Fatal(err)
+	}
+	if len(engine.inputs) != 2 || engine.inputs[0].ReplaySessionID != 33 || engine.inputs[1].ReplaySessionID != 33 || len(runs.finishes) != 1 || runs.finishes[0] {
+		t.Fatalf("inputs=%+v finishes=%v", engine.inputs, runs.finishes)
+	}
+	if runs.owners[0] == runs.owners[1] {
+		t.Fatal("claims reused owner token")
+	}
+}
+func TestKnownReplayStatusSkipsEngine(t *testing.T) {
+	for _, status := range []string{"downloading", "completed", "failed"} {
+		t.Run(status, func(t *testing.T) {
+			item := claimed()
+			item.ReplayStatus = status
+			runs := &runFake{item: item, finishOK: true}
+			engine := &engineFake{}
+			uc := RunReleasedPeriodRecordings{Runs: runs, Catalog: catalogFake{}, Engine: engine}
+			if err := uc.ExecuteByID(context.Background(), 11); err != nil {
+				t.Fatal(err)
+			}
+			if len(engine.inputs) != 0 || len(runs.finishes) != 1 || runs.finishes[0] != (status == "failed") {
+				t.Fatalf("inputs=%v finishes=%v", engine.inputs, runs.finishes)
+			}
+		})
+	}
+}
+func TestBusyClaimAndRejectedEngineRemainRecoverable(t *testing.T) {
+	for _, message := range []string{"replay_transition_in_progress", "media_finalization_in_progress"} {
+		t.Run(message, func(t *testing.T) {
+			runs := &runFake{item: claimed(), finishOK: true}
+			engine := &engineFake{message: message}
+			uc := RunReleasedPeriodRecordings{Runs: runs, Catalog: catalogFake{}, Engine: engine}
+			if err := uc.ExecuteByID(context.Background(), 11); err == nil {
+				t.Fatal("expected retryable error")
+			}
+			if len(runs.finishes) != 0 {
+				t.Fatal("rejection finalized")
+			}
+		})
+	}
+	runs := &runFake{item: repo.PeriodRun{PeriodRecording: periodrecording.PeriodRecording{Status: "processing"}}}
+	uc := RunReleasedPeriodRecordings{Runs: runs, Catalog: catalogFake{}, Engine: &engineFake{}}
+	if err := uc.ExecuteByID(context.Background(), 11); err != nil {
+		t.Fatalf("busy durable claim should defer to scanner: %v", err)
+	}
+}
+func TestScannerProcessesDatabaseIDs(t *testing.T) {
+	runs := &runFake{ids: []uint64{11, 12}, item: claimed(), finishOK: true}
+	engine := &engineFake{accepted: true}
+	uc := RunReleasedPeriodRecordings{Runs: runs, Catalog: catalogFake{}, Engine: engine}
+	out, err := uc.Execute(context.Background(), RunInput{})
 	if err != nil {
-		t.Fatalf("Execute() err=%v", err)
+		t.Fatal(err)
 	}
-	if out.Started != 1 || out.Processed != 1 || out.Failed != 0 {
-		t.Fatalf("output=%+v", out)
-	}
-	if engine.input.ReplaySessionID != 33 || engine.input.FilePath != "replays/33.dav" {
-		t.Fatalf("engine input=%+v", engine.input)
-	}
-	if len(media.updatePeriodCalls) != 3 {
-		t.Fatalf("expected 3 period updates, got %d", len(media.updatePeriodCalls))
-	}
-	if len(media.updateReplayCalls) != 1 || media.updateReplayCalls[0] != "downloading" {
-		t.Fatalf("replay updates=%v", media.updateReplayCalls)
+	if out.Scanned != 2 || len(runs.claimedIDs) != 2 || runs.claimedIDs[0] != 11 || runs.claimedIDs[1] != 12 {
+		t.Fatalf("out=%+v ids=%v", out, runs.claimedIDs)
 	}
 }
 
-func TestRunReleasedPeriodRecordings_FailsRequestWhenReplayRejected(t *testing.T) {
-	t.Parallel()
+func TestCatalogRejectionUsesProofOfNoDispatch(t *testing.T) {
+	cameras := map[string]runtimeentity.Camera{
+		"different DVR":      {ID: 7, DvrID: 9, Status: "active", RecordingEnabled: true},
+		"disabled":           {ID: 7, DvrID: 5, Status: "disabled", RecordingEnabled: true},
+		"recording disabled": {ID: 7, DvrID: 5, Status: "active", RecordingEnabled: false},
+	}
+	for name, camera := range cameras {
+		for _, proven := range []bool{true, false} {
+			t.Run(name+map[bool]string{true: "/unstarted", false: "/uncertain"}[proven], func(t *testing.T) {
+				item := claimed()
+				item.ReplayProvenUnstarted = proven
+				runs := &runFake{item: item, finishOK: true}
+				engine := &engineFake{accepted: true}
+				uc := RunReleasedPeriodRecordings{Runs: runs, Catalog: catalogFake{camera: &camera}, Engine: engine}
+				err := uc.ExecuteByID(context.Background(), 11)
+				if len(engine.inputs) != 0 {
+					t.Fatal("engine called with rejected camera")
+				}
+				if proven {
+					if err != nil || len(runs.finishes) != 1 || !runs.finishes[0] || runs.messages[0] != "camera_not_recordable" || len(runs.marks) != 0 {
+						t.Fatalf("err=%v finishes=%v messages=%v marks=%v", err, runs.finishes, runs.messages, runs.marks)
+					}
+				} else if err == nil || len(runs.finishes) != 0 || len(runs.marks) != 1 || runs.marks[0] != "engine_attempt_uncertain: camera_not_recordable" {
+					t.Fatalf("err=%v finishes=%v marks=%v", err, runs.finishes, runs.marks)
+				}
+			})
+		}
+	}
+}
 
-	media := &fakeMedia{
-		items: []periodrecordingentity.PeriodRecording{{
-			ID:        11,
-			DvrID:     5,
-			CameraID:  7,
-			StartTime: time.Date(2026, 3, 20, 11, 58, 0, 0, time.UTC),
-			EndTime:   time.Date(2026, 3, 20, 12, 4, 0, 0, time.UTC),
-			ReleaseAt: time.Date(2026, 3, 20, 12, 4, 59, 0, time.UTC),
-			Status:    "scheduled",
-		}},
-		replay: replaysessionentity.ReplaySession{ID: 33, FilePath: "replays/33.dav"},
+func TestExpiredOwnerOrOldDatabaseCannotDispatch(t *testing.T) {
+	for _, unsupported := range []bool{false, true} {
+		item := claimed()
+		item.ReplayProofSupported = !unsupported
+		runs := &runFake{item: item, finishOK: true, markFails: !unsupported}
+		engine := &engineFake{accepted: true}
+		uc := RunReleasedPeriodRecordings{Runs: runs, Catalog: catalogFake{}, Engine: engine}
+		if err := uc.ExecuteByID(context.Background(), 11); err == nil || len(engine.inputs) != 0 || len(runs.finishes) != 0 {
+			t.Fatalf("unsupported=%v err=%v inputs=%v finishes=%v", unsupported, err, engine.inputs, runs.finishes)
+		}
 	}
-	uc := RunReleasedPeriodRecordings{
-		Catalog: fakeCatalog{
-			dvr: runtimeentity.Dvr{ID: 5, IPAddress: "10.0.0.5"},
-			camera: runtimeentity.Camera{
-				ID:               7,
-				DvrID:            5,
-				Channel:          4,
-				StreamType:       "main",
-				Status:           "active",
-				RecordingEnabled: true,
-			},
-		},
-		Media:       media,
-		Engine:      &fakeEngine{accepted: false, message: "rejected", err: errors.New("boom")},
-		Idempotency: fakeIdempotency{},
-	}
+}
 
-	out, err := uc.Execute(context.Background(), RunInput{Now: time.Date(2026, 3, 20, 12, 5, 0, 0, time.UTC)})
-	if err == nil {
-		t.Fatalf("expected error")
-	}
-	if out.Failed != 1 || out.Processed != 1 {
-		t.Fatalf("output=%+v", out)
-	}
-	if len(media.updateReplayCalls) == 0 || media.updateReplayCalls[len(media.updateReplayCalls)-1] != "failed" {
-		t.Fatalf("replay updates=%v", media.updateReplayCalls)
+func TestLargeTimeoutClampedToLease(t *testing.T) {
+	runs := &runFake{item: claimed(), finishOK: true}
+	engine := &engineFake{accepted: true}
+	uc := RunReleasedPeriodRecordings{Runs: runs, Catalog: catalogFake{}, Engine: engine, ExecutionTimeout: 2 * time.Hour}
+	if err := uc.ExecuteByID(context.Background(), 11); err != nil || runs.ttl != 3600 || len(engine.inputs) != 1 {
+		t.Fatalf("ttl=%d inputs=%v err=%v", runs.ttl, engine.inputs, err)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	devicehealthsnapshot "github.com/macielcr7/vms-scheduler/internal/domain/entity/system/device_health_snapshot"
 	systemrepo "github.com/macielcr7/vms-scheduler/internal/domain/repository/system"
 	grpcdbshared "github.com/macielcr7/vms-scheduler/internal/infra/repository/shared/grpcdb"
+	"google.golang.org/protobuf/proto"
 )
 
 type Repository struct {
@@ -44,11 +45,22 @@ func (r *Repository) UpsertDeviceHealthSnapshots(ctx context.Context, rctx reque
 		})
 	}
 
-	_, err := r.client.System.UpsertSystemDeviceHealthSnapshots(ctx, &systempb.UpsertSystemDeviceHealthSnapshotsRequest{
+	req := &systempb.UpsertSystemDeviceHealthSnapshotsRequest{
 		Context: grpcdbshared.ToCommonRequestContext(rctx),
 		Items:   reqItems,
-	})
-	return grpcdbshared.MapGRPCError(err)
+		Compact: true,
+	}
+	if len(reqItems) > 500 || proto.Size(req) > 128*1024 {
+		return fmt.Errorf("snapshot request exceeds item or byte limit")
+	}
+	resp, err := r.client.System.UpsertSystemDeviceHealthSnapshots(ctx, req)
+	if err != nil {
+		return grpcdbshared.MapGRPCError(err)
+	}
+	if !resp.GetCompact() {
+		return fmt.Errorf("database did not acknowledge compact snapshot write")
+	}
+	return nil
 }
 
 var _ systemrepo.DeviceHealthSnapshotRepository = (*Repository)(nil)

@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
+	periodrunpb "github.com/macielcr7/vms-proto-go/gen/database/period_run"
+	schedulerunpb "github.com/macielcr7/vms-proto-go/gen/database/schedule_run"
 	routingservice "github.com/macielcr7/vms-scheduler/internal/application/service/routing"
 	appshared "github.com/macielcr7/vms-scheduler/internal/application/service/shared"
 	usecaseconversionreconcile "github.com/macielcr7/vms-scheduler/internal/application/usecase/scheduler/conversion_reconcile"
@@ -28,9 +30,9 @@ import (
 	logshared "github.com/macielcr7/vms-scheduler/internal/infra/log/shared"
 	"github.com/macielcr7/vms-scheduler/internal/infra/messaging/rabbitmq"
 	prometheusmetrics "github.com/macielcr7/vms-scheduler/internal/infra/metrics/prometheus"
-	idempotencygrpcdb "github.com/macielcr7/vms-scheduler/internal/infra/repository/idempotency/key/grpcdb"
 	leasedvrgrpcdb "github.com/macielcr7/vms-scheduler/internal/infra/repository/lease/dvr_engine_lease/grpcdb"
 	schedulergrpcdb "github.com/macielcr7/vms-scheduler/internal/infra/repository/scheduler/grpcdb"
+	periodrungrpcdb "github.com/macielcr7/vms-scheduler/internal/infra/repository/scheduler/period_run_grpcdb"
 	grpcdbshared "github.com/macielcr7/vms-scheduler/internal/infra/repository/shared/grpcdb"
 	alertgrpcdb "github.com/macielcr7/vms-scheduler/internal/infra/repository/system/alert/grpcdb"
 	systemgrpcdb "github.com/macielcr7/vms-scheduler/internal/infra/repository/system/config/grpcdb"
@@ -53,6 +55,9 @@ func New(cfg config.Config, logger *slog.Logger, handler http.Handler, component
 	}
 	if handler == nil {
 		return nil, fmt.Errorf("handler is required")
+	}
+	if cfg.ShutdownTimeout <= 0 {
+		cfg.ShutdownTimeout = 10 * time.Second
 	}
 
 	srv := &http.Server{
@@ -89,17 +94,25 @@ func Run(ctx context.Context, cfg config.Config) error {
 	}
 	defer func() { _ = dbDial.Conn.Close() }()
 
-	publisher := rabbitmq.NewPublisher(rabbitmq.Config{
-		URL:            cfg.RabbitMQURL,
-		ReconnectDelay: cfg.RabbitMQReconnectDelay,
-		Observer:       metricsRegistry,
-	}, logger)
+	rabbitConfig := rabbitmq.Config{
+		URL:                 cfg.RabbitMQURL,
+		ReconnectDelay:      cfg.RabbitMQReconnectDelay,
+		DialTimeout:         cfg.RabbitMQDialTimeout,
+		WriteTimeout:        cfg.RabbitMQWriteTimeout,
+		PublishTimeout:      cfg.RabbitMQPublishTimeout,
+		Heartbeat:           cfg.RabbitMQHeartbeat,
+		DeliveryTimeout:     cfg.RabbitMQDeliveryTimeout,
+		RetryDelay:          cfg.RabbitMQRetryDelay,
+		MaxDeliveryAttempts: cfg.RabbitMQMaxDeliveryAttempts,
+		Observer:            metricsRegistry,
+	}
+	publisher := rabbitmq.NewPublisher(rabbitConfig, logger)
 
 	schedulesRepo := schedulergrpcdb.NewScheduleRepository(dbDial.Client)
 	catalogRepo := schedulergrpcdb.NewCatalogRepository(dbDial.Client)
 	mediaRepo := schedulergrpcdb.NewMediaRepository(dbDial.Client)
+	periodRuns := periodrungrpcdb.New(periodrunpb.NewVmsDatabasePeriodRunServiceClient(dbDial.Conn))
 	leaseRepo := leasedvrgrpcdb.New(dbDial.Client)
-	idempotencyRepo := idempotencygrpcdb.New(dbDial.Client)
 	systemRepo := systemgrpcdb.New(dbDial.Client)
 	alertRepo := alertgrpcdb.New(dbDial.Client)
 	deviceHealthSnapshotRepo := devicehealthsnapshotgrpcdb.New(dbDial.Client)
@@ -114,38 +127,34 @@ func Run(ctx context.Context, cfg config.Config) error {
 	}
 
 	runDueSchedules := usecaserunrecordingschedule.RunDueSchedules{
-		Schedules:             schedulesRepo,
-		Catalog:               catalogRepo,
-		Media:                 mediaRepo,
-		Engine:                enginePort,
-		Idempotency:           idempotencyRepo,
-		ReleaseRecoveries:     usecaserunrecordingschedule.NewMemoryReleaseRecoveryStore(),
-		Clock:                 appshared.SystemClock{},
-		BatchLimit:            cfg.JobBatchLimit,
-		IdempotencyTTLSeconds: cfg.ScheduleIdempotencyTTLSeconds,
+		Schedules:   schedulesRepo,
+		Runs:        schedulergrpcdb.NewScheduleRunRepository(schedulerunpb.NewVmsDatabaseScheduleRunServiceClient(dbDial.Conn)),
+		Catalog:     catalogRepo,
+		Engine:      enginePort,
+		Clock:       appshared.SystemClock{},
+		BatchLimit:  cfg.JobBatchLimit,
+		ItemTimeout: cfg.JobItemTimeout,
 	}
 	runReconcile := usecaseconversionreconcile.RunConversionReconcile{
-		Media:                 mediaRepo,
-		System:                systemRepo,
-		FileStore:             fileStore,
-		Publisher:             publisher,
-		Idempotency:           idempotencyRepo,
-		Alerts:                alertRepo,
-		Clock:                 appshared.SystemClock{},
-		BatchLimit:            cfg.JobBatchLimit,
-		IdempotencyTTLSeconds: cfg.ReconcileIdempotencyTTLSeconds,
+		Media:       mediaRepo,
+		System:      systemRepo,
+		FileStore:   fileStore,
+		Publisher:   publisher,
+		Alerts:      alertRepo,
+		BatchLimit:  cfg.JobBatchLimit,
+		ItemTimeout: cfg.JobItemTimeout,
 	}
 	runDeviceHealthSnapshots := usecasedevicehealthsnapshot.RunDeviceHealthSnapshotCapture{
 		Catalog:   catalogRepo,
 		Snapshots: deviceHealthSnapshotRepo,
 	}
 	runCleanup := usecaseretentioncleanup.RunRetentionCleanup{
-		System:     systemRepo,
-		Media:      mediaRepo,
-		Alerts:     alertRepo,
-		FileStore:  fileStore,
-		Clock:      appshared.SystemClock{},
-		BatchLimit: cfg.JobBatchLimit,
+		System:      systemRepo,
+		Media:       mediaRepo,
+		Alerts:      alertRepo,
+		FileStore:   fileStore,
+		BatchLimit:  cfg.JobBatchLimit,
+		ItemTimeout: cfg.JobItemTimeout,
 	}
 	runEngineRebalance := usecaseenginerebalance.RunEngineRebalanceAnalysis{
 		Leases:              leaseRepo,
@@ -154,22 +163,23 @@ func Run(ctx context.Context, cfg config.Config) error {
 		MinimumActiveLeases: cfg.RebalanceMinimumActiveLeases,
 		MinimumSkew:         cfg.RebalanceMinimumSkew,
 	}
+	itemTimeout := cfg.JobItemTimeout
+	if itemTimeout <= 0 {
+		itemTimeout = cfg.JobTimeout
+	}
 	runPeriodRecordings := usecaseperiodrecording.RunReleasedPeriodRecordings{
-		Catalog:               catalogRepo,
-		Media:                 mediaRepo,
-		Engine:                enginePort,
-		Idempotency:           idempotencyRepo,
-		Clock:                 appshared.SystemClock{},
-		BatchLimit:            cfg.JobBatchLimit,
-		IdempotencyTTLSeconds: cfg.PeriodRecordingTTLSeconds,
+		Catalog:          catalogRepo,
+		Runs:             periodRuns,
+		Engine:           enginePort,
+		BatchLimit:       cfg.JobBatchLimit,
+		ExecutionTimeout: itemTimeout,
 	}
 	runPendingPeriodRecordings := usecaseperiodrecordingenqueue.RunPendingPeriodRecordings{
-		Media:                 mediaRepo,
-		Publisher:             publisher,
-		Idempotency:           idempotencyRepo,
-		Clock:                 appshared.SystemClock{},
-		BatchLimit:            cfg.JobBatchLimit,
-		IdempotencyTTLSeconds: cfg.PeriodRecordingTTLSeconds,
+		Media:       mediaRepo,
+		Runs:        periodRuns,
+		Publisher:   publisher,
+		BatchLimit:  cfg.JobBatchLimit,
+		ItemTimeout: cfg.JobItemTimeout,
 	}
 
 	engineDependency := buildEngineDependency(cfg, engineDir)
@@ -183,7 +193,7 @@ func Run(ctx context.Context, cfg config.Config) error {
 	}
 	readiness := appshared.NewReadinessService(cfg.DepsTimeout, readinessDeps...)
 	handler := otelhttp.NewHandler(httpapi.NewRouter(readiness, metricsRegistry.Handler()), "vms-scheduler-http")
-	jobs := buildCronJobs(cfg, logger, runDueSchedules, runDeviceHealthSnapshots, runPendingPeriodRecordings, runReconcile, runCleanup, runEngineRebalance)
+	jobs := buildCronJobs(cfg, logger, runDueSchedules, runDeviceHealthSnapshots, runPendingPeriodRecordings, runPeriodRecordings, runReconcile, runCleanup, runEngineRebalance, metricsRegistry)
 	jobRuntimes, err := buildJobRuntimes(cfg, logger, metricsRegistry, jobs)
 	if err != nil {
 		return err
@@ -191,11 +201,7 @@ func Run(ctx context.Context, cfg config.Config) error {
 	components := make([]appshared.RuntimeComponent, 0, len(jobRuntimes)+2)
 	components = append(components, publisher)
 	if cfg.PeriodRecordingEnabled {
-		components = append(components, rabbitmq.NewPeriodRecordingConsumer(rabbitmq.Config{
-			URL:            cfg.RabbitMQURL,
-			ReconnectDelay: cfg.RabbitMQReconnectDelay,
-			Observer:       metricsRegistry,
-		}, logger, periodRecordingConsumerRunner{usecase: runPeriodRecordings}))
+		components = append(components, rabbitmq.NewPeriodRecordingConsumer(rabbitConfig, logger, runPeriodRecordings))
 	}
 	components = append(components, jobRuntimes...)
 	app, err := New(cfg, logger, handler, components...)
@@ -212,16 +218,30 @@ func buildCronJobs(
 	runDueSchedules usecaserunrecordingschedule.RunDueSchedules,
 	runDeviceHealthSnapshots usecasedevicehealthsnapshot.RunDeviceHealthSnapshotCapture,
 	runPendingPeriodRecordings usecaseperiodrecordingenqueue.RunPendingPeriodRecordings,
+	runPeriodRecordings usecaseperiodrecording.RunReleasedPeriodRecordings,
 	runReconcile usecaseconversionreconcile.RunConversionReconcile,
 	runCleanup usecaseretentioncleanup.RunRetentionCleanup,
 	runEngineRebalance usecaseenginerebalance.RunEngineRebalanceAnalysis,
+	metrics *prometheusmetrics.Registry,
 ) []cronruntime.Job {
+	recordItems := func(job string, scanned int) {
+		if metrics != nil {
+			metrics.RecordJobItems(job, scanned)
+		}
+	}
+	recordBacklog := func(queue string, seconds uint64, observed bool) {
+		if metrics != nil && observed {
+			capSeconds := uint64(math.MaxInt64 / int64(time.Second))
+			metrics.SetQueueAge(queue, time.Duration(min(seconds, capSeconds))*time.Second)
+		}
+	}
 	return []cronruntime.Job{
 		{
 			Name:     "due-schedules",
 			Schedule: cfg.DueScanSchedule,
 			Run: func(jobCtx context.Context) error {
 				output, err := runDueSchedules.Execute(jobCtx, usecaserunrecordingschedule.RunDueInput{})
+				recordItems("due-schedules", output.Scanned)
 				logger.Info("due schedules run finished",
 					"scanned", output.Scanned,
 					"started", output.Started,
@@ -238,6 +258,7 @@ func buildCronJobs(
 			OverlapPolicy: cronruntime.OverlapPolicySkip,
 			Run: func(jobCtx context.Context) error {
 				output, err := runDeviceHealthSnapshots.Execute(jobCtx, usecasedevicehealthsnapshot.RunInput{})
+				recordItems("device-health-snapshots", output.DvrsScanned+output.CamerasScanned)
 				logger.Info("device health snapshot capture finished",
 					"dvrs_scanned", output.DvrsScanned,
 					"cameras_scanned", output.CamerasScanned,
@@ -258,9 +279,30 @@ func buildCronJobs(
 					return nil
 				}
 				output, err := runPendingPeriodRecordings.Execute(jobCtx, usecaseperiodrecordingenqueue.RunInput{})
+				recordItems("period-recordings-enqueue", output.Scanned)
 				logger.Info("period recordings enqueue finished",
 					"scanned", output.Scanned,
 					"published", output.Published,
+					"skipped", output.Skipped,
+					"failed", output.Failed,
+				)
+				return err
+			},
+		},
+		{
+			Name:          "period-recordings-recovery",
+			Schedule:      cfg.PeriodRecordingSchedule,
+			OverlapPolicy: cronruntime.OverlapPolicySkip,
+			Run: func(jobCtx context.Context) error {
+				if !cfg.PeriodRecordingEnabled {
+					return nil
+				}
+				output, err := runPeriodRecordings.Execute(jobCtx, usecaseperiodrecording.RunInput{})
+				recordItems("period-recordings-recovery", output.Scanned)
+				recordBacklog("period-recordings", output.OldestDueAgeSeconds, output.BacklogObserved)
+				logger.Info("period recordings recovery finished",
+					"scanned", output.Scanned,
+					"started", output.Started,
 					"skipped", output.Skipped,
 					"failed", output.Failed,
 				)
@@ -272,6 +314,8 @@ func buildCronJobs(
 			Schedule: cfg.ReconcileSchedule,
 			Run: func(jobCtx context.Context) error {
 				output, err := runReconcile.Execute(jobCtx, usecaseconversionreconcile.RunInput{})
+				recordItems("reconcile-conversion", output.Scanned)
+				recordBacklog("conversion", output.OldestBacklogAgeSeconds, output.BacklogObserved)
 				logger.Info("conversion reconcile finished",
 					"scanned", output.Scanned,
 					"published", output.Published,
@@ -295,6 +339,8 @@ func buildCronJobs(
 					return nil
 				}
 				output, err := runCleanup.Execute(jobCtx, usecaseretentioncleanup.RunInput{})
+				recordItems("retention-cleanup", output.Scanned)
+				recordBacklog("retention", output.OldestBacklogAgeSeconds, output.BacklogObserved)
 				logger.Info("retention cleanup finished",
 					"auto_cleanup", output.AutoCleanup,
 					"scanned", output.Scanned,
@@ -310,6 +356,7 @@ func buildCronJobs(
 			Schedule: cfg.RebalanceAnalysisSchedule,
 			Run: func(jobCtx context.Context) error {
 				output, err := runEngineRebalance.Execute(jobCtx, usecaseenginerebalance.RunInput{})
+				recordItems("engine-rebalance-analysis", output.ActiveLeases)
 				logger.Info("engine rebalance analysis finished",
 					"ready_engines", output.ReadyEngines,
 					"active_leases", output.ActiveLeases,
@@ -327,15 +374,6 @@ func buildCronJobs(
 	}
 }
 
-type periodRecordingConsumerRunner struct {
-	usecase usecaseperiodrecording.RunReleasedPeriodRecordings
-}
-
-func (r periodRecordingConsumerRunner) Execute(ctx context.Context, now time.Time) error {
-	_, err := r.usecase.Execute(ctx, usecaseperiodrecording.RunInput{Now: now})
-	return err
-}
-
 func buildEngineDependency(cfg config.Config, directory routingservice.EngineDirectory) appshared.DependencyChecker {
 	if directory == nil {
 		return dependencyshared.NewTCPChecker("vms-engine", cfg.EngineGRPCAddr)
@@ -346,6 +384,16 @@ func buildEngineDependency(cfg config.Config, directory routingservice.EngineDir
 func buildJobRuntimes(cfg config.Config, logger *slog.Logger, observer *prometheusmetrics.Registry, jobs []cronruntime.Job) ([]appshared.RuntimeComponent, error) {
 	if len(jobs) == 0 {
 		return nil, nil
+	}
+	if observer != nil {
+		now := time.Now()
+		for _, job := range jobs {
+			deadline, err := cronruntime.FirstCompletionDeadline(job.Schedule, now, cfg.JobTimeout)
+			if err != nil {
+				return nil, fmt.Errorf("job %s schedule: %w", job.Name, err)
+			}
+			observer.RegisterJob(job.Name, deadline)
+		}
 	}
 
 	switch strings.ToLower(strings.TrimSpace(cfg.CoordinationMode)) {
@@ -430,22 +478,20 @@ func (a *App) Run(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	errCh := make(chan error, len(a.components)+1)
-	var wg sync.WaitGroup
+	count := len(a.components) + 1
+	errCh := make(chan error, count)
+	done := make(chan struct{}, count)
 
-	wg.Add(1)
 	go func() {
-		defer wg.Done()
+		defer func() { done <- struct{}{} }()
 		if err := a.httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("http server: %w", err)
 		}
 	}()
 
 	for _, component := range a.components {
-		component := component
-		wg.Add(1)
 		go func() {
-			defer wg.Done()
+			defer func() { done <- struct{}{} }()
 			if err := component.Run(runCtx); err != nil {
 				errCh <- fmt.Errorf("%s: %w", component.Name(), err)
 			}
@@ -454,25 +500,27 @@ func (a *App) Run(ctx context.Context) error {
 
 	select {
 	case <-runCtx.Done():
-		return a.shutdown(&wg, nil)
+		return a.shutdown(done, count, nil)
 	case err := <-errCh:
 		cancel()
-		return a.shutdown(&wg, err)
+		return a.shutdown(done, count, err)
 	}
 }
 
-func (a *App) shutdown(wg *sync.WaitGroup, runErr error) error {
+func (a *App) shutdown(done <-chan struct{}, count int, runErr error) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), a.cfg.ShutdownTimeout)
 	defer cancel()
 
 	shutdownErr := a.httpServer.Shutdown(shutdownCtx)
-	wg.Wait()
-
-	if runErr != nil {
-		return runErr
+	if shutdownErr != nil {
+		_ = a.httpServer.Close()
 	}
-	if shutdownErr != nil && !errors.Is(shutdownErr, http.ErrServerClosed) && !errors.Is(shutdownErr, context.Canceled) {
-		return shutdownErr
+	for range count {
+		select {
+		case <-done:
+		case <-shutdownCtx.Done():
+			return errors.Join(runErr, fmt.Errorf("scheduler drain: %w", shutdownCtx.Err()))
+		}
 	}
-	return nil
+	return errors.Join(runErr, shutdownErr)
 }

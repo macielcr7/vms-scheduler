@@ -25,6 +25,8 @@ func (f *fakeObserver) RecordJob(job, status string, _ time.Duration) {
 	f.jobs = append(f.jobs, observedJob{name: job, status: status})
 }
 
+func (*fakeObserver) SetJobNextDue(string, time.Time) {}
+
 func TestRuntimeObserver(t *testing.T) {
 	observer := &fakeObserver{}
 	done := make(chan struct{}, 1)
@@ -35,10 +37,7 @@ func TestRuntimeObserver(t *testing.T) {
 			if appshared.CorrelationIDFromContext(ctx) == "" {
 				t.Fatalf("expected correlation_id in job context")
 			}
-			select {
-			case done <- struct{}{}:
-			default:
-			}
+			defer func() { done <- struct{}{} }()
 			return nil
 		},
 	})
@@ -57,6 +56,20 @@ func TestRuntimeObserver(t *testing.T) {
 		t.Fatalf("job did not run")
 	}
 
+	// Wait for the success to be observed before canceling the parent.
+	deadline := time.Now().Add(time.Second)
+	for {
+		observer.mu.Lock()
+		completed := observerHasStatus(observer.jobs, "due-schedules", "completed")
+		observer.mu.Unlock()
+		if completed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("job success was not recorded")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	cancel()
 	if err := <-errCh; err != nil {
 		t.Fatalf("Run() err=%v", err)
@@ -67,6 +80,50 @@ func TestRuntimeObserver(t *testing.T) {
 	}
 	if observer.jobs[0].name != "due-schedules" || observer.jobs[0].status != "completed" {
 		t.Fatalf("unexpected observer payload: %#v", observer.jobs[0])
+	}
+}
+
+func TestRuntimeDoesNotReturnWhileAJobDrains(t *testing.T) {
+	observer := &fakeObserver{}
+	expired := make(chan struct{})
+	finish := make(chan struct{})
+	release := sync.OnceFunc(func() { close(finish) })
+	t.Cleanup(release)
+	worker := NewRuntime(nil, 20*time.Millisecond, observer, Job{
+		Name: "due-schedules", Schedule: "@every 1s",
+		Run: func(ctx context.Context) error {
+			<-ctx.Done()
+			close(expired)
+			<-finish
+			return nil
+		},
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- worker.Run(ctx) }()
+	select {
+	case <-expired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the job deadline did not expire")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		t.Fatalf("cron returned before the job drained: %v", err)
+	case <-time.After(60 * time.Millisecond):
+	}
+	release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cron did not exit after the job drained")
+	}
+	if !observerHasStatus(observer.jobs, "due-schedules", "timeout") {
+		t.Fatalf("wanted timeout status, got %#v", observer.jobs)
 	}
 }
 

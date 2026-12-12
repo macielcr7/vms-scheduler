@@ -25,6 +25,7 @@ Copie `.env.example` para `.env` e informe os endereços gRPC e `RABBITMQ_URL`. 
 | `DATABASE_GRPC_DIAL_TIMEOUT` | Opcional | `5s` | Timeout de conexão com o banco via gRPC. |
 | `ENGINE_GRPC_ADDR` | Obrigatória lógica | `vms-engine:50052` | Endereço base do `vms-engine` no modo `single`. |
 | `ENGINE_GRPC_DIAL_TIMEOUT` | Opcional | `5s` | Timeout de conexão com o engine. |
+| `ENGINE_GRPC_IDLE_TTL` | Opcional | `2m` | Inatividade após a última RPC. O pool preserva conexões em uso ou com leases válidos no Database. |
 
 ## Engine Routing
 
@@ -51,20 +52,20 @@ Copie `.env.example` para `.env` e informe os endereços gRPC e `RABBITMQ_URL`. 
 | `SCHEDULER_LEASE_RETRY_PERIOD` | Opcional | `2s` | Intervalo entre novas tentativas de renew/aquisição. |
 | `DEPS_TIMEOUT` | Opcional | `250ms` | Timeout das checagens de dependência para `readyz`. |
 | `SHUTDOWN_TIMEOUT` | Opcional | `10s` | Janela de shutdown gracioso. |
-| `JOB_TIMEOUT` | Opcional | `30s` | Timeout padrão por execução de job. |
+| `JOB_TIMEOUT` | Opcional | `30s` | Prazo total de cada execução cron. |
+| `SCHEDULER_JOB_ITEM_TIMEOUT` | Opcional | `10s` | Prazo de cada item de agenda, pedido por período, conversão ou retenção, limitado pelo prazo do job. |
 | `SCHEDULER_DUE_SCAN_SCHEDULE` | Opcional | `@every 30s` | Cron/intervalo do job de schedules devidos. |
 | `SCHEDULER_DEVICE_HEALTH_SNAPSHOT_SCHEDULE` | Opcional | `@every 5m` | Cron/intervalo da captura periódica de snapshots técnicos de DVRs e câmeras. |
 | `SCHEDULER_RECONCILE_SCHEDULE` | Opcional | `@every 5m` | Cron/intervalo do job de reconcile de conversão. |
-| `SCHEDULER_PERIOD_RECORDING_ENABLED` | Opcional | `true` | Liga o agendamento de gravações por período e seu consumidor RabbitMQ. |
-| `SCHEDULER_PERIOD_RECORDING_SCHEDULE` | Opcional | `@every 30s` | Intervalo da busca de gravações por período. |
+| `SCHEDULER_PERIOD_RECORDING_ENABLED` | Opcional | `true` | Habilita publicação, consumo de release e recuperação de pedidos por período. |
+| `SCHEDULER_PERIOD_RECORDING_SCHEDULE` | Opcional | `@every 30s` | Intervalo dos jobs independentes de publicação e recuperação. |
 | `SCHEDULER_CLEANUP_SCHEDULE` | Opcional | `0 0 2 * * *` | Cron do cleanup/retention. |
 | `SCHEDULER_REBALANCE_ANALYSIS_SCHEDULE` | Opcional | `@every 2m` | Cron/intervalo da análise de skew entre engines. |
-| `SCHEDULER_JOB_BATCH_LIMIT` | Opcional | `100` | Limite de itens por lote em jobs batch. |
+| `SCHEDULER_JOB_BATCH_LIMIT` | Opcional | `100` | Limite de itens por página, com teto de 1.000. Conversão e retenção limitam cada página a 500 itens. |
 | `SCHEDULER_REBALANCE_MIN_ACTIVE_LEASES` | Opcional | `8` | Mínimo de leases ativos para sugerir rebalance. |
 | `SCHEDULER_REBALANCE_MIN_SKEW` | Opcional | `3` | Diferença mínima entre engines para gerar recomendação. |
-| `SCHEDULER_SCHEDULE_IDEMPOTENCY_TTL_SECONDS` | Opcional | `120` | TTL das chaves de idempotência de schedules. |
-| `SCHEDULER_PERIOD_RECORDING_IDEMPOTENCY_TTL_SECONDS` | Opcional | `600` | TTL das chaves de idempotência de gravações por período. |
-| `SCHEDULER_RECONCILE_IDEMPOTENCY_TTL_SECONDS` | Opcional | `600` | TTL das chaves de idempotência do reconcile. |
+
+O Database controla a posse de ocorrências agendadas em 45 segundos. Para pedidos por período, a posse padrão é de 120 segundos e pode ser estendida para cobrir o prazo de execução e a margem de finalização.
 
 ## Messaging And Storage
 
@@ -72,6 +73,13 @@ Copie `.env.example` para `.env` e informe os endereços gRPC e `RABBITMQ_URL`. 
 | --- | --- | --- | --- |
 | `RABBITMQ_URL` | Obrigatória | sem default | URL do broker para jobs de conversão e gravação por período. |
 | `RABBITMQ_RECONNECT_DELAY` | Opcional | `2s` | Backoff entre tentativas de reconectar ao RabbitMQ. |
+| `RABBITMQ_DIAL_TIMEOUT` | Opcional | `5s` | Prazo de conexão e handshake AMQP. |
+| `RABBITMQ_WRITE_TIMEOUT` | Opcional | `5s` | Limite de escrita no transporte AMQP. |
+| `RABBITMQ_PUBLISH_TIMEOUT` | Opcional | `5s` | Prazo total da publicação, incluindo espera e confirmação. |
+| `RABBITMQ_HEARTBEAT` | Opcional | `10s` | Intervalo de heartbeat, entre 1 e 60 segundos. |
+| `RABBITMQ_DELIVERY_TIMEOUT` | Opcional | `30s` | Orçamento de entrega e confirmação para pedidos por período. |
+| `RABBITMQ_RETRY_DELAY` | Opcional | `1s` | Espera inicial entre tentativas de uma entrega. |
+| `RABBITMQ_MAX_DELIVERY_ATTEMPTS` | Opcional | `3` | Tentativas de processamento por entrega, com teto de 10. |
 | `MEDIA_STORAGE_DRIVER` | Opcional | `local` | Backend de mídia: `local` ou `s3`. |
 | `MEDIA_BASE_PATH` | Obrigatória lógica | `/data/media` | Raiz local usada no cleanup quando o backend é `local`. |
 | `MEDIA_BUCKET` | Condicional | vazio | Bucket remoto usado quando `MEDIA_STORAGE_DRIVER=s3`. |

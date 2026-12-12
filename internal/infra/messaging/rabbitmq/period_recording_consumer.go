@@ -8,35 +8,27 @@ import (
 	"time"
 
 	appshared "github.com/macielcr7/vms-scheduler/internal/application/service/shared"
-	repositorycommon "github.com/macielcr7/vms-scheduler/internal/domain/repository/common"
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
 type periodRecordingRunner interface {
-	Execute(ctx context.Context, now time.Time) error
+	ExecuteByID(ctx context.Context, periodRecordingID uint64) error
 }
 
 type PeriodRecordingConsumer struct {
-	url            string
-	reconnectDelay time.Duration
-	logger         *slog.Logger
-	runner         periodRecordingRunner
-	prefetch       int
+	cfg      Config
+	logger   *slog.Logger
+	runner   periodRecordingRunner
+	prefetch int
 }
 
 func NewPeriodRecordingConsumer(cfg Config, logger *slog.Logger, runner periodRecordingRunner) *PeriodRecordingConsumer {
-	if cfg.ReconnectDelay <= 0 {
-		cfg.ReconnectDelay = 2 * time.Second
-	}
+	cfg = cfg.withDefaults()
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &PeriodRecordingConsumer{
-		url:            cfg.URL,
-		reconnectDelay: cfg.ReconnectDelay,
-		logger:         logger,
-		runner:         runner,
-		prefetch:       1,
+		cfg: cfg, logger: logger, runner: runner, prefetch: 1,
 	}
 }
 
@@ -54,41 +46,49 @@ func (c *PeriodRecordingConsumer) Run(ctx context.Context) error {
 			return nil
 		}
 
-		conn, err := amqp.Dial(c.url)
+		conn, transport, err := dial(ctx, c.cfg)
 		if err != nil {
 			c.logger.Warn("period recording consumer connection failed", "err", err)
-			if !waitForNextAttempt(ctx, c.reconnectDelay) {
+			if !waitForNextAttempt(ctx, c.cfg.ReconnectDelay) {
 				return nil
 			}
 			continue
 		}
 
-		err = c.runConnected(ctx, conn)
-		_ = conn.Close()
+		err = c.runConnected(ctx, conn, transport)
+		transport.close()
 		if err != nil && ctx.Err() == nil {
 			c.logger.Warn("period recording consumer cycle failed", "err", err)
 		}
-		if !waitForNextAttempt(ctx, c.reconnectDelay) {
+		if !waitForNextAttempt(ctx, c.cfg.ReconnectDelay) {
 			return nil
 		}
 	}
 }
 
-func (c *PeriodRecordingConsumer) runConnected(ctx context.Context, conn *amqp.Connection) error {
+func (c *PeriodRecordingConsumer) runConnected(ctx context.Context, conn *amqp.Connection, transport *boundedConn) error {
+	stop := context.AfterFunc(ctx, transport.close)
+	defer stop()
+	setupCtx, cancel := context.WithTimeout(ctx, c.cfg.DialTimeout)
+	stopSetup := context.AfterFunc(setupCtx, transport.close)
 	channel, err := conn.Channel()
-	if err != nil {
-		return err
+	if err == nil {
+		err = setupPeriodRecordingTopology(channel)
 	}
-	defer func() { _ = channel.Close() }()
-
-	if err := setupTopology(channel); err != nil {
-		return err
+	if err == nil {
+		err = channel.Qos(c.prefetch, 0, false)
 	}
-	if err := channel.Qos(c.prefetch, 0, false); err != nil {
-		return err
+	var deliveries <-chan amqp.Delivery
+	if err == nil {
+		deliveries, err = channel.Consume(defaultPeriodRecordingReleaseQueue, "", false, false, false, false, nil)
 	}
-
-	deliveries, err := channel.Consume(defaultPeriodRecordingReleaseQueue, "", false, false, false, false, nil)
+	if !stopSetup() || setupCtx.Err() != nil {
+		transport.close()
+		if setupCtx.Err() != nil {
+			err = setupCtx.Err()
+		}
+	}
+	cancel()
 	if err != nil {
 		return err
 	}
@@ -114,42 +114,96 @@ func (c *PeriodRecordingConsumer) runConnected(ctx context.Context, conn *amqp.C
 			if !ok {
 				return errors.New("delivery channel closed")
 			}
-			if err := c.handleDelivery(ctx, delivery); err != nil {
+			if err := c.handleBoundedDelivery(ctx, delivery, transport.close); err != nil {
 				return err
 			}
 		}
 	}
 }
 
+func (c *PeriodRecordingConsumer) handleBoundedDelivery(ctx context.Context, delivery amqp.Delivery, abort func()) error {
+	deliveryCtx, cancel := context.WithTimeout(ctx, c.cfg.DeliveryTimeout)
+	// The deadline includes the ACK write: closing the transport interrupts an
+	// acknowledgement blocked by a broker that stopped reading.
+	stop := context.AfterFunc(deliveryCtx, abort)
+	err := c.handleDelivery(deliveryCtx, delivery)
+	if !stop() || deliveryCtx.Err() != nil {
+		abort()
+		if deliveryCtx.Err() != nil {
+			err = deliveryCtx.Err()
+		}
+	}
+	cancel()
+	return err
+}
+
 func (c *PeriodRecordingConsumer) handleDelivery(ctx context.Context, delivery amqp.Delivery) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	payload, err := decodePeriodRecordingPayload(delivery.Body)
 	if err != nil {
 		c.logger.Warn("period recording payload invalid", "err", err)
 		return delivery.Ack(false)
 	}
 
-	runCtx := ctx
+	cfg := c.cfg.withDefaults()
+	// Reserve part of the delivery budget for the final ACK. If work times
+	// out first, recovery is already durable and may proceed independently.
+	reserve := cfg.WriteTimeout
+	if reserve > cfg.DeliveryTimeout/2 {
+		reserve = cfg.DeliveryTimeout / 2
+	}
+	runCtx, cancel := context.WithTimeout(ctx, cfg.DeliveryTimeout-reserve)
+	defer cancel()
 	if correlationID := strings.TrimSpace(payload.CorrelationID); correlationID != "" {
 		runCtx = appshared.WithCorrelationID(runCtx, correlationID)
 	}
 
-	releaseAt, err := time.Parse(time.RFC3339, payload.ReleaseAt)
+	_, err = time.Parse(time.RFC3339, payload.ReleaseAt)
 	if err != nil {
 		c.logger.Warn("period recording release_at invalid", "err", err, "period_recording_id", payload.PeriodRecordingID)
 		return delivery.Ack(false)
 	}
 
-	if err := c.runner.Execute(runCtx, releaseAt.UTC()); err != nil {
-		c.logger.Warn("period recording processing failed", "err", err, "period_recording_id", payload.PeriodRecordingID)
-		if shouldRequeuePeriodRecording(err) {
-			return delivery.Nack(false, true)
+	for attempt := 1; attempt <= cfg.MaxDeliveryAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		return delivery.Ack(false)
+		if runCtx.Err() != nil {
+			break
+		}
+		err := c.runner.ExecuteByID(runCtx, payload.PeriodRecordingID)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		} // Leave unacked on shutdown.
+		if err == nil {
+			return delivery.Ack(false)
+		}
+		c.logger.Warn("period recording processing failed", "err", err, "period_recording_id", payload.PeriodRecordingID, "attempt", attempt)
+		if attempt == cfg.MaxDeliveryAttempts || runCtx.Err() != nil {
+			break
+		}
+		delay := cfg.RetryDelay
+		if delay > 30*time.Second {
+			delay = 30 * time.Second
+		}
+		for n := 1; n < attempt && delay < 30*time.Second; n++ {
+			delay *= 2
+			if delay > 30*time.Second {
+				delay = 30 * time.Second
+			}
+		}
+		if !waitForNextAttempt(runCtx, delay) {
+			break
+		}
 	}
-
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// The row was durable before publication, and the scanner includes pending,
+	// scheduled and expired processing claims. It recovers this ID without an
+	// endless hot redelivery loop, even when the database is unavailable now.
+	c.logger.Warn("period recording deferred to database recovery", "period_recording_id", payload.PeriodRecordingID)
 	return delivery.Ack(false)
-}
-
-func shouldRequeuePeriodRecording(err error) bool {
-	return errors.Is(err, repositorycommon.ErrUnavailable)
 }

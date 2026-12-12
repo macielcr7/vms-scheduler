@@ -12,10 +12,11 @@ import (
 func TestEncodePayload_EncodesCandidate(t *testing.T) {
 	now := time.Date(2026, 3, 14, 10, 0, 0, 0, time.UTC)
 	payload, err := encodePayload(conversioncandidate.Candidate{
-		MediaType:      conversioncandidate.MediaTypeRecording,
-		MediaID:        7,
-		SourceFilePath: "/tmp/input.raw",
-		TargetFilePath: "/tmp/output.mp4",
+		MediaType:       conversioncandidate.MediaTypeRecording,
+		MediaID:         7,
+		SourceFilePath:  "/tmp/input.raw",
+		TargetFilePath:  "/tmp/output.mp4",
+		SourceFrameRate: "12000/1001",
 	}, now)
 	if err != nil {
 		t.Fatalf("encodePayload() error = %v", err)
@@ -30,6 +31,9 @@ func TestEncodePayload_EncodesCandidate(t *testing.T) {
 	}
 	if decoded.RequestedAt != now.Format(time.RFC3339) {
 		t.Fatalf("RequestedAt = %q", decoded.RequestedAt)
+	}
+	if decoded.SourceFrameRate != "12000/1001" {
+		t.Fatalf("SourceFrameRate = %q", decoded.SourceFrameRate)
 	}
 }
 

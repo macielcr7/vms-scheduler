@@ -2,281 +2,191 @@ package period_recording
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	appshared "github.com/macielcr7/vms-scheduler/internal/application/service/shared"
 	requestcontext "github.com/macielcr7/vms-scheduler/internal/domain/entity/common/request_context"
-	periodrecordingentity "github.com/macielcr7/vms-scheduler/internal/domain/entity/scheduler/period_recording"
 	repositorycommon "github.com/macielcr7/vms-scheduler/internal/domain/repository/common"
-	idempotencyrepo "github.com/macielcr7/vms-scheduler/internal/domain/repository/idempotency"
 	schedulerrepo "github.com/macielcr7/vms-scheduler/internal/domain/repository/scheduler"
 	schedulersvc "github.com/macielcr7/vms-scheduler/internal/domain/service/scheduler"
 )
 
-const (
-	sourceService             = "vms-scheduler"
-	idempotencyScopeProcess   = "scheduler.period_recording"
-	defaultSuccessStatus      = "replay_started"
-	defaultUnavailableMessage = "dependency_unavailable"
-)
-
 var ErrInvalidInput = errors.New("invalid input")
 
-type RunInput struct {
-	Now time.Time
-}
-
+type RunInput struct{ Now time.Time }
 type RunOutput struct {
-	Scanned   int
-	Started   int
-	Skipped   int
-	Failed    int
-	Processed int
+	Scanned, Started, Skipped, Failed, Processed int
+	OldestDueAgeSeconds                          uint64
+	BacklogObserved                              bool
 }
 
 type RunReleasedPeriodRecordings struct {
-	Catalog               schedulerrepo.CatalogRepository
-	Media                 schedulerrepo.MediaRepository
-	Engine                schedulersvc.Engine
-	Idempotency           idempotencyrepo.KeyRepository
-	Clock                 appshared.Clock
-	BatchLimit            uint32
-	IdempotencyTTLSeconds uint32
+	Runs             schedulerrepo.PeriodRunRepository
+	Catalog          schedulerrepo.CatalogRepository
+	Engine           schedulersvc.Engine
+	BatchLimit       uint32
+	LeaseSeconds     uint32
+	ExecutionTimeout time.Duration
 }
 
-func (u RunReleasedPeriodRecordings) Execute(ctx context.Context, input RunInput) (RunOutput, error) {
-	if u.Catalog == nil || u.Media == nil || u.Engine == nil || u.Idempotency == nil {
+// Execute scans the database directly, independent of message delivery.
+func (u RunReleasedPeriodRecordings) Execute(ctx context.Context, _ RunInput) (RunOutput, error) {
+	if u.Runs == nil || u.Catalog == nil || u.Engine == nil {
 		return RunOutput{}, fmt.Errorf("%w: dependencies are required", ErrInvalidInput)
 	}
-
-	now := input.Now.UTC()
-	if now.IsZero() {
-		now = useClock(u.Clock).Now().UTC()
-	}
-
-	rctx := baseRequestContext(ctx, "")
-	items, err := u.Media.ListReleasedPeriodRecordings(ctx, rctx, now, normalizeLimit(u.BatchLimit))
+	limit := schedulersvc.NormalizeBatchLimit(u.BatchLimit)
+	due, err := u.Runs.ListDuePeriodRuns(ctx, baseRequestContext(ctx), limit)
 	if err != nil {
 		return RunOutput{}, err
 	}
-
-	output := RunOutput{Scanned: len(items)}
-	var itemErrors []error
-
-	for _, item := range items {
-		item = item.Normalize()
-		itemOutput, itemErr := u.handleItem(ctx, item)
-		output.Started += itemOutput.Started
-		output.Skipped += itemOutput.Skipped
-		output.Failed += itemOutput.Failed
-		output.Processed += itemOutput.Processed
-		if itemErr != nil {
-			itemErrors = append(itemErrors, fmt.Errorf("period recording %d: %w", item.ID, itemErr))
+	output := RunOutput{Scanned: len(due.IDs), OldestDueAgeSeconds: due.OldestDueAgeSeconds, BacklogObserved: true}
+	var errs []error
+	for _, id := range due.IDs {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		item, err := u.executeByID(ctx, id)
+		output.Started += item.Started
+		output.Skipped += item.Skipped
+		output.Failed += item.Failed
+		output.Processed += item.Processed
+		if err != nil {
+			errs = append(errs, fmt.Errorf("period recording %d: %w", id, err))
 		}
 	}
-
-	return output, errors.Join(itemErrors...)
+	return output, errors.Join(errs...)
 }
 
-func (u RunReleasedPeriodRecordings) handleItem(ctx context.Context, item periodrecordingentity.PeriodRecording) (RunOutput, error) {
-	idempotencyKey := buildProcessKey(item.ID)
-	rctx := baseRequestContext(ctx, idempotencyKey)
+// ExecuteByID processes exactly the request identified by a notification.
+func (u RunReleasedPeriodRecordings) ExecuteByID(ctx context.Context, id uint64) error {
+	_, err := u.executeByID(ctx, id)
+	return err
+}
 
-	status, _, err := u.Idempotency.AcquireIdempotencyKey(
-		ctx,
-		rctx,
-		idempotencyScopeProcess,
-		idempotencyKey,
-		hashPeriodRecording(item),
-		normalizeTTL(u.IdempotencyTTLSeconds),
-	)
+func (u RunReleasedPeriodRecordings) executeByID(ctx context.Context, id uint64) (RunOutput, error) {
+	if u.Runs == nil || u.Catalog == nil || u.Engine == nil || id == 0 {
+		return RunOutput{Failed: 1}, fmt.Errorf("%w: dependencies and id are required", ErrInvalidInput)
+	}
+	timeout := u.ExecutionTimeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	// The per-attempt budget must fit inside the largest supported lease.
+	if timeout > 3585*time.Second {
+		timeout = 3585 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	owner := uuid.NewString()
+	ttl := u.LeaseSeconds
+	if ttl == 0 {
+		ttl = 120
+	}
+	if ttl > 3600 {
+		ttl = 3600
+	}
+	minimumTTL := uint32((timeout+time.Second-1)/time.Second) + 15
+	if ttl < minimumTTL {
+		ttl = minimumTTL
+	}
+	rctx := baseRequestContext(ctx)
+	item, err := u.Runs.ClaimPeriodRun(ctx, rctx, id, owner, ttl)
 	if err != nil {
 		return RunOutput{Failed: 1}, err
 	}
-
-	switch status {
-	case idempotencyrepo.AcquireStatusAlreadyCompleted, idempotencyrepo.AcquireStatusAlreadyInProgress:
-		return RunOutput{Skipped: 1}, nil
-	case idempotencyrepo.AcquireStatusAcquired:
+	if !item.Acquired {
+		switch item.Status {
+		case "completed", "failed", "canceled", "missing", "pending", "scheduled", "processing":
+			return RunOutput{Skipped: 1}, nil
+		default:
+			return RunOutput{Skipped: 1}, fmt.Errorf("period recording %d is not claimable: %w", id, repositorycommon.ErrUnavailable)
+		}
+	}
+	finish := func(failed bool, message string) (RunOutput, error) {
+		updated, err := u.Runs.FinishPeriodRun(ctx, rctx, id, owner, item.ReplaySessionID, failed, false, message)
+		if err != nil {
+			return RunOutput{Failed: 1}, err
+		}
+		if !updated {
+			return RunOutput{Failed: 1}, fmt.Errorf("period recording %d claim expired: %w", id, repositorycommon.ErrUnavailable)
+		}
+		if failed {
+			return RunOutput{Processed: 1, Failed: 1}, nil
+		}
+		return RunOutput{Processed: 1, Started: 1}, nil
+	}
+	switch item.ReplayStatus {
+	case "downloading", "completed":
+		return finish(false, "replay_started")
+	case "failed":
+		return finish(true, "replay_failed")
+	case "pending":
 	default:
-		return RunOutput{Failed: 1}, fmt.Errorf("unexpected acquire status: %d", status)
+		return RunOutput{Failed: 1}, fmt.Errorf("unexpected replay status %q: %w", item.ReplayStatus, repositorycommon.ErrUnavailable)
 	}
-
-	return u.processAcquired(ctx, rctx, item)
-}
-
-func (u RunReleasedPeriodRecordings) processAcquired(ctx context.Context, rctx requestcontext.RequestContext, item periodrecordingentity.PeriodRecording) (RunOutput, error) {
-	processing := "processing"
-	starting := "starting_replay"
-	if _, err := u.Media.UpdatePeriodRecordingStatus(ctx, rctx, item.ID, schedulerrepo.PeriodRecordingUpdateStatusPatch{
-		Status:        &processing,
-		StatusMessage: &starting,
-	}); err != nil {
-		return u.releaseRetryableFailure(ctx, rctx, err)
+	if !item.ReplayProofSupported {
+		return RunOutput{Failed: 1}, fmt.Errorf("database does not support durable engine attempt tracking: %w", repositorycommon.ErrUnavailable)
 	}
-
+	markAttempt := func(reason string) error {
+		updated, err := u.Runs.FinishPeriodRun(ctx, rctx, id, owner, item.ReplaySessionID, false, true, reason)
+		if err != nil {
+			return err
+		}
+		if !updated {
+			return fmt.Errorf("period recording %d claim or replay changed: %w", id, repositorycommon.ErrUnavailable)
+		}
+		return nil
+	}
 	dvr, err := u.Catalog.GetDvrRuntime(ctx, rctx, item.DvrID)
 	if err != nil {
-		return u.failTerminal(ctx, rctx, item, defaultUnavailableMessage, err, 0)
+		return RunOutput{Failed: 1}, err
 	}
 	camera, err := u.Catalog.GetCamera(ctx, rctx, item.CameraID)
 	if err != nil {
-		return u.failTerminal(ctx, rctx, item, defaultUnavailableMessage, err, 0)
-	}
-	if camera.DvrID != 0 && camera.DvrID != item.DvrID {
-		return u.failTerminal(ctx, rctx, item, "camera_not_in_dvr", nil, 0)
-	}
-	if camera.Status != "active" || !camera.RecordingEnabled {
-		return u.failTerminal(ctx, rctx, item, "camera_not_recordable", nil, 0)
-	}
-
-	replay, err := u.Media.CreateReplaySession(ctx, rctx, item.DvrID, item.CameraID, item.UserID, item.StartTime, item.EndTime, "")
-	if err != nil {
-		return u.failTerminal(ctx, rctx, item, "create_replay_session_failed", err, 0)
-	}
-	if _, err := u.Media.UpdatePeriodRecordingStatus(ctx, rctx, item.ID, schedulerrepo.PeriodRecordingUpdateStatusPatch{
-		Status:          &processing,
-		StatusMessage:   &starting,
-		ReplaySessionID: uint64Ptr(replay.ID),
-	}); err != nil {
-		return u.failTerminal(ctx, rctx, item, "update_period_recording_failed", err, replay.ID)
-	}
-
-	accepted, message, _, err := u.Engine.DownloadReplay(ctx, rctx, schedulersvc.DownloadReplayInput{
-		Dvr:             dvr,
-		CameraID:        camera.ID,
-		Channel:         camera.Channel,
-		StreamType:      camera.StreamType,
-		Start:           item.StartTime,
-		End:             item.EndTime,
-		FilePath:        replay.FilePath,
-		ReplaySessionID: replay.ID,
-	})
-	if err != nil || !accepted {
-		failErr := err
-		if failErr == nil {
-			failErr = fmt.Errorf("engine rejected download_replay: %s", message)
-		}
-		return u.failTerminal(ctx, rctx, item, "download_replay_failed", failErr, replay.ID)
-	}
-
-	if err := u.Media.UpdateReplaySessionStatus(appshared.DetachContext(ctx), baseRequestContext(ctx, ""), replay.ID, "downloading", ""); err != nil {
-		return u.failTerminal(ctx, rctx, item, "update_replay_session_failed", err, replay.ID)
-	}
-
-	completed := "completed"
-	if _, err := u.Media.UpdatePeriodRecordingStatus(ctx, rctx, item.ID, schedulerrepo.PeriodRecordingUpdateStatusPatch{
-		Status:          &completed,
-		StatusMessage:   stringPtr(defaultSuccessStatus),
-		ReplaySessionID: uint64Ptr(replay.ID),
-	}); err != nil {
-		return u.failTerminal(ctx, rctx, item, "update_period_recording_failed", err, replay.ID)
-	}
-
-	if err := u.Idempotency.CompleteIdempotencyKey(ctx, rctx, idempotencyScopeProcess, rctx.IdempotencyKey, map[string]any{
-		"period_recording_id": item.ID,
-		"replay_session_id":   replay.ID,
-		"status":              completed,
-	}); err != nil {
 		return RunOutput{Failed: 1}, err
 	}
-
-	return RunOutput{Processed: 1, Started: 1}, nil
-}
-
-func (u RunReleasedPeriodRecordings) failTerminal(ctx context.Context, rctx requestcontext.RequestContext, item periodrecordingentity.PeriodRecording, reason string, err error, replaySessionID uint64) (RunOutput, error) {
-	message := reason
+	if (camera.DvrID != 0 && camera.DvrID != item.DvrID) || camera.Status != "active" || !camera.RecordingEnabled {
+		if item.ReplayProvenUnstarted {
+			return finish(true, "camera_not_recordable")
+		}
+		if err := markAttempt("engine_attempt_uncertain: camera_not_recordable"); err != nil {
+			return RunOutput{Failed: 1}, err
+		}
+		return RunOutput{Failed: 1}, fmt.Errorf("camera unavailable for replay with uncertain engine outcome: %w", repositorycommon.ErrUnavailable)
+	}
+	// Persist uncertainty before dispatch, so a lost reply or worker cannot
+	// make a subsequent claim mistake this replay for a never-sent one.
+	if err := markAttempt("engine_attempt_uncertain: dispatching"); err != nil {
+		return RunOutput{Failed: 1}, err
+	}
+	accepted, message, replayID, err := u.Engine.DownloadReplay(ctx, rctx, schedulersvc.DownloadReplayInput{
+		Dvr: dvr, CameraID: camera.ID, Channel: camera.Channel, StreamType: camera.StreamType,
+		Start: item.StartTime, End: item.EndTime, FilePath: item.ReplayFilePath, ReplaySessionID: item.ReplaySessionID,
+	})
 	if err != nil {
-		message = fmt.Sprintf("%s: %v", reason, err)
+		// Best effort with the same bounded context; dispatching is already durable.
+		_ = markAttempt("engine_attempt_uncertain: engine_response_unknown")
+		return RunOutput{Failed: 1}, err
 	}
-
-	if replaySessionID != 0 {
-		_ = u.Media.UpdateReplaySessionStatus(appshared.DetachContext(ctx), baseRequestContext(ctx, ""), replaySessionID, "failed", message)
+	if !accepted {
+		reason := "engine_attempt_uncertain: engine_rejected"
+		if message == "replay_transition_in_progress" || message == "media_finalization_in_progress" {
+			reason = "engine_attempt_uncertain: " + message
+		}
+		_ = markAttempt(reason)
+		return RunOutput{Failed: 1}, fmt.Errorf("engine rejected replay: %s: %w", message, repositorycommon.ErrUnavailable)
 	}
-
-	failed := "failed"
-	_, updateErr := u.Media.UpdatePeriodRecordingStatus(appshared.DetachContext(ctx), baseRequestContext(ctx, ""), item.ID, schedulerrepo.PeriodRecordingUpdateStatusPatch{
-		Status:          &failed,
-		StatusMessage:   &message,
-		ReplaySessionID: optionalReplaySessionID(replaySessionID),
-	})
-	completeErr := u.Idempotency.CompleteIdempotencyKey(ctx, rctx, idempotencyScopeProcess, rctx.IdempotencyKey, map[string]any{
-		"period_recording_id": item.ID,
-		"status":              failed,
-		"message":             message,
-	})
-
-	return RunOutput{Processed: 1, Failed: 1}, errors.Join(err, updateErr, completeErr)
-}
-
-func (u RunReleasedPeriodRecordings) releaseRetryableFailure(ctx context.Context, rctx requestcontext.RequestContext, err error) (RunOutput, error) {
-	releaseErr := u.Idempotency.ReleaseIdempotencyKey(ctx, rctx, idempotencyScopeProcess, rctx.IdempotencyKey, err.Error())
-	if releaseErr != nil && !errors.Is(releaseErr, repositorycommon.ErrNotFound) {
-		return RunOutput{Failed: 1}, errors.Join(err, releaseErr)
+	if replayID != 0 && replayID != item.ReplaySessionID {
+		_ = markAttempt("engine_attempt_uncertain: unexpected_replay_id")
+		return RunOutput{Failed: 1}, fmt.Errorf("engine returned unexpected replay id: %w", repositorycommon.ErrUnavailable)
 	}
-	return RunOutput{Failed: 1}, err
+	return finish(false, "replay_started")
 }
 
-func baseRequestContext(ctx context.Context, idempotencyKey string) requestcontext.RequestContext {
-	return requestcontext.RequestContext{
-		CorrelationID:  appshared.CorrelationIDFromContext(ctx),
-		IdempotencyKey: idempotencyKey,
-		SourceService:  sourceService,
-	}.Normalize()
-}
-
-func normalizeLimit(limit uint32) uint32 {
-	if limit == 0 {
-		return 100
-	}
-	return limit
-}
-
-func normalizeTTL(ttl uint32) uint32 {
-	if ttl == 0 {
-		return 300
-	}
-	return ttl
-}
-
-func useClock(clock appshared.Clock) appshared.Clock {
-	if clock == nil {
-		return appshared.SystemClock{}
-	}
-	return clock
-}
-
-func buildProcessKey(id uint64) string {
-	return fmt.Sprintf("period-recording:%d", id)
-}
-
-func hashPeriodRecording(item periodrecordingentity.PeriodRecording) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%d:%s:%s:%s",
-		item.ID,
-		item.DvrID,
-		item.CameraID,
-		item.StartTime.UTC().Format(time.RFC3339Nano),
-		item.EndTime.UTC().Format(time.RFC3339Nano),
-		item.ReleaseAt.UTC().Format(time.RFC3339Nano),
-	)))
-	return hex.EncodeToString(sum[:])
-}
-
-func stringPtr(v string) *string {
-	return &v
-}
-
-func uint64Ptr(v uint64) *uint64 {
-	return &v
-}
-
-func optionalReplaySessionID(v uint64) *uint64 {
-	if v == 0 {
-		return nil
-	}
-	return &v
+func baseRequestContext(ctx context.Context) requestcontext.RequestContext {
+	return requestcontext.RequestContext{CorrelationID: appshared.CorrelationIDFromContext(ctx), SourceService: "vms-scheduler"}.Normalize()
 }

@@ -19,6 +19,12 @@ type Registry struct {
 	leaderGauge        prom.Gauge
 	jobLeaderGauge     *prom.GaugeVec
 	leadershipTotal    *prom.CounterVec
+	jobLastSuccess     *prom.GaugeVec
+	jobNextDue         *prom.GaugeVec
+	jobItemsExamined   *prom.CounterVec
+	queueOldestAge     *prom.GaugeVec
+	queueObservedAt    *prom.GaugeVec
+	registeredJobs     map[string]struct{}
 	mu                 sync.Mutex
 	jobLeadership      map[string]bool
 }
@@ -72,6 +78,17 @@ func New() (*Registry, error) {
 		[]string{"job", "state"},
 	)
 
+	jobLastSuccess := prom.NewGaugeVec(prom.GaugeOpts{Name: "vms_scheduler_job_last_success_timestamp_seconds", Help: "Unix time of the last successful execution on this replica (0 means none)."}, []string{"job"})
+	jobNextDue := prom.NewGaugeVec(prom.GaugeOpts{Name: "vms_scheduler_job_next_due_timestamp_seconds", Help: "Unix deadline for the next successful job execution on this replica."}, []string{"job"})
+	jobItemsExamined := prom.NewCounterVec(prom.CounterOpts{Name: "vms_scheduler_job_items_examined_total", Help: "Items examined by scheduler jobs on this replica."}, []string{"job"})
+	queueOldestAge := prom.NewGaugeVec(prom.GaugeOpts{Name: "vms_scheduler_queue_oldest_age_seconds", Help: "Age of the oldest pending item at the last successful queue observation; 0 means empty."}, []string{"queue"})
+	queueObservedAt := prom.NewGaugeVec(prom.GaugeOpts{Name: "vms_scheduler_queue_observed_timestamp_seconds", Help: "Unix time of the last successful queue age observation."}, []string{"queue"})
+	for _, collector := range []prom.Collector{jobLastSuccess, jobNextDue, jobItemsExamined, queueOldestAge, queueObservedAt} {
+		if err := registry.Register(collector); err != nil {
+			return nil, fmt.Errorf("register scheduler observer: %w", err)
+		}
+	}
+
 	if err := registry.Register(jobsTotal); err != nil {
 		return nil, fmt.Errorf("register jobsTotal: %w", err)
 	}
@@ -99,6 +116,12 @@ func New() (*Registry, error) {
 		leaderGauge:        leaderGauge,
 		jobLeaderGauge:     jobLeaderGauge,
 		leadershipTotal:    leadershipTotal,
+		jobLastSuccess:     jobLastSuccess,
+		jobNextDue:         jobNextDue,
+		jobItemsExamined:   jobItemsExamined,
+		queueOldestAge:     queueOldestAge,
+		queueObservedAt:    queueObservedAt,
+		registeredJobs:     make(map[string]struct{}),
 		jobLeadership:      make(map[string]bool),
 	}, nil
 }
@@ -110,6 +133,9 @@ func (r *Registry) Handler() http.Handler {
 func (r *Registry) RecordJob(job, status string, duration time.Duration) {
 	r.jobsTotal.WithLabelValues(job, status).Inc()
 	r.jobDurationSeconds.WithLabelValues(job, status).Observe(duration.Seconds())
+	if status == "completed" {
+		r.jobLastSuccess.WithLabelValues(job).Set(float64(time.Now().Unix()))
+	}
 }
 
 func (r *Registry) SetConnected(connected bool) {
@@ -120,27 +146,88 @@ func (r *Registry) SetConnected(connected bool) {
 	r.rabbitConnected.Set(0)
 }
 
-func (r *Registry) SetJobLeader(job string, leader bool) {
+// RegisterJob exposes each configured job even before a replica acquires its lease.
+func (r *Registry) RegisterJob(job string, firstDue time.Time) {
+	if job == "" {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-
-	r.jobLeadership[job] = leader
+	if _, ok := r.registeredJobs[job]; ok {
+		return
+	}
+	r.registeredJobs[job] = struct{}{}
+	leader, exists := r.jobLeadership[job]
+	if !exists {
+		leader = r.jobLeadership["all-jobs"]
+		r.jobLeadership[job] = leader
+	}
 	if leader {
 		r.jobLeaderGauge.WithLabelValues(job).Set(1)
 	} else {
 		r.jobLeaderGauge.WithLabelValues(job).Set(0)
 	}
-	active := 0
-	for _, value := range r.jobLeadership {
-		if value {
-			active++
-		}
+	r.jobLastSuccess.WithLabelValues(job).Set(0)
+	r.jobItemsExamined.WithLabelValues(job).Add(0)
+	r.setJobNextDue(job, firstDue)
+}
+
+// SetJobNextDue sets the deadline for the next successful execution.
+func (r *Registry) SetJobNextDue(job string, due time.Time) { r.setJobNextDue(job, due) }
+func (r *Registry) setJobNextDue(job string, due time.Time) {
+	value := float64(0)
+	if !due.IsZero() {
+		value = float64(due.Unix())
 	}
-	if active > 0 {
-		r.leaderGauge.Set(1)
+	r.jobNextDue.WithLabelValues(job).Set(value)
+}
+
+// RecordJobItems counts items examined by a job.
+func (r *Registry) RecordJobItems(job string, count int) {
+	if count < 0 {
 		return
 	}
-	r.leaderGauge.Set(0)
+	r.jobItemsExamined.WithLabelValues(job).Add(float64(count))
+}
+
+// SetQueueAge records the oldest pending item's age and observation time.
+// A zero age means the queue was empty (or its oldest item was younger than a second).
+func (r *Registry) SetQueueAge(queue string, age time.Duration) {
+	if age < 0 {
+		age = 0
+	}
+	r.queueOldestAge.WithLabelValues(queue).Set(age.Seconds())
+	r.queueObservedAt.WithLabelValues(queue).Set(float64(time.Now().Unix()))
+}
+
+func (r *Registry) SetJobLeader(job string, leader bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.jobLeadership[job] = leader
+	value := float64(0)
+	if leader {
+		value = 1
+	}
+	if job == "all-jobs" {
+		for name := range r.registeredJobs {
+			r.jobLeadership[name] = leader
+			r.jobLeaderGauge.WithLabelValues(name).Set(value)
+		}
+	} else {
+		r.jobLeaderGauge.WithLabelValues(job).Set(value)
+	}
+	active := false
+	for _, value := range r.jobLeadership {
+		if value {
+			active = true
+			break
+		}
+	}
+	if active {
+		r.leaderGauge.Set(1)
+	} else {
+		r.leaderGauge.Set(0)
+	}
 }
 
 func (r *Registry) RecordLeadershipTransition(job, state string) {

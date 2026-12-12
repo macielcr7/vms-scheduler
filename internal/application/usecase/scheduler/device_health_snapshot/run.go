@@ -41,6 +41,10 @@ func (u RunDeviceHealthSnapshotCapture) Execute(ctx context.Context, _ RunInput)
 		return RunOutput{}, fmt.Errorf("%w: dependencies are required", ErrInvalidInput)
 	}
 
+	if pages, ok := u.Catalog.(schedulerrepo.CatalogHealthPager); ok {
+		return u.executePaged(ctx, pages)
+	}
+
 	rctx := baseRequestContext(ctx)
 	dvrs, err := u.Catalog.ListActiveDvrs(ctx, rctx)
 	if err != nil {

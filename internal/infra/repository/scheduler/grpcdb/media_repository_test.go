@@ -305,6 +305,17 @@ func TestNormalizeLimit_DefaultsToOneHundred(t *testing.T) {
 	}
 }
 
+func TestInterleaveLimitedBoundsCapacity(t *testing.T) {
+	empty := interleaveLimited[int](^uint32(0), nil, nil)
+	if len(empty) != 0 || cap(empty) != 0 {
+		t.Fatalf("empty page allocated capacity %d", cap(empty))
+	}
+	items := interleaveLimited(^uint32(0), make([]int, 1000), make([]int, 1000))
+	if len(items) != 1000 || cap(items) != 1000 {
+		t.Fatalf("page exceeded limit: len=%d, cap=%d", len(items), cap(items))
+	}
+}
+
 func TestOptionalUint64_ZeroReturnsNil(t *testing.T) {
 	if got := optionalUint64(0); got != nil {
 		t.Fatalf("optionalUint64(0)=%v", got)

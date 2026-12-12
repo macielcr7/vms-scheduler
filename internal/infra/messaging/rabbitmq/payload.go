@@ -11,12 +11,13 @@ import (
 )
 
 type conversionJobPayload struct {
-	JobID          string `json:"job_id"`
-	MediaType      string `json:"media_type"`
-	MediaID        uint64 `json:"media_id"`
-	SourceFilePath string `json:"source_file_path"`
-	TargetFilePath string `json:"target_file_path"`
-	RequestedAt    string `json:"requested_at"`
+	JobID           string `json:"job_id"`
+	MediaType       string `json:"media_type"`
+	MediaID         uint64 `json:"media_id"`
+	SourceFilePath  string `json:"source_file_path"`
+	TargetFilePath  string `json:"target_file_path"`
+	SourceFrameRate string `json:"source_frame_rate,omitempty"`
+	RequestedAt     string `json:"requested_at"`
 }
 
 type periodRecordingJobPayload struct {
@@ -42,12 +43,13 @@ func encodePayload(candidate conversioncandidate.Candidate, now time.Time) ([]by
 	}
 
 	payload := conversionJobPayload{
-		JobID:          uuid.NewString(),
-		MediaType:      candidate.MediaType,
-		MediaID:        candidate.MediaID,
-		SourceFilePath: candidate.SourceFilePath,
-		TargetFilePath: candidate.TargetFilePath,
-		RequestedAt:    now.UTC().Format(time.RFC3339),
+		JobID:           uuid.NewString(),
+		MediaType:       candidate.MediaType,
+		MediaID:         candidate.MediaID,
+		SourceFilePath:  candidate.SourceFilePath,
+		TargetFilePath:  candidate.TargetFilePath,
+		SourceFrameRate: candidate.SourceFrameRate,
+		RequestedAt:     now.UTC().Format(time.RFC3339),
 	}
 	return json.Marshal(payload)
 }
