@@ -16,6 +16,7 @@ import (
 	replaysessionentity "github.com/macielcr7/vms-scheduler/internal/domain/entity/scheduler/replay_session"
 	repositorycommon "github.com/macielcr7/vms-scheduler/internal/domain/repository/common"
 	schedulerrepo "github.com/macielcr7/vms-scheduler/internal/domain/repository/scheduler"
+	schedulersvc "github.com/macielcr7/vms-scheduler/internal/domain/service/scheduler"
 	grpcdbshared "github.com/macielcr7/vms-scheduler/internal/infra/repository/shared/grpcdb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -266,6 +267,7 @@ func (r *MediaRepository) ListPendingConversion(ctx context.Context, rctx reques
 		}
 		candidate.ConversionStatus = conversionStatusString(item.GetConversionStatus())
 		candidate.ConversionGeneration = item.GetConversionGeneration()
+		candidate.SourceFrameRate = item.GetSourceFrameRate()
 		recordings = append(recordings, candidate)
 	}
 
@@ -288,6 +290,7 @@ func (r *MediaRepository) ListPendingConversion(ctx context.Context, rctx reques
 		}
 		candidate.ConversionStatus = conversionStatusString(item.GetConversionStatus())
 		candidate.ConversionGeneration = item.GetConversionGeneration()
+		candidate.SourceFrameRate = item.GetSourceFrameRate()
 		replays = append(replays, candidate)
 	}
 
@@ -385,6 +388,14 @@ func conversionStatusString(status commonpb.ConversionStatus) string {
 		return "pending"
 	case commonpb.ConversionStatus_CONVERSION_STATUS_QUEUED:
 		return "queued"
+	case commonpb.ConversionStatus_CONVERSION_STATUS_CONVERTING:
+		return "converting"
+	case commonpb.ConversionStatus_CONVERSION_STATUS_COMPLETED:
+		return "completed"
+	case commonpb.ConversionStatus_CONVERSION_STATUS_FAILED:
+		return "failed"
+	case commonpb.ConversionStatus_CONVERSION_STATUS_SKIPPED:
+		return "skipped"
 	default:
 		return ""
 	}
@@ -543,10 +554,7 @@ func fromPeriodRecordingStatus(status mediapb.PeriodRecordingStatus) string {
 }
 
 func normalizeLimit(limit uint32) uint32 {
-	if limit == 0 {
-		return 100
-	}
-	return limit
+	return schedulersvc.NormalizeBatchLimit(limit)
 }
 
 func optionalUint64(value uint64) *uint64 {
@@ -565,7 +573,14 @@ func optionalUint32(value uint32) *uint32 {
 
 func interleaveLimited[T any](limit uint32, groups ...[]T) []T {
 	target := int(normalizeLimit(limit))
-	out := make([]T, 0, target)
+	capacity := 0
+	for _, group := range groups {
+		capacity += min(target-capacity, len(group))
+	}
+	out := make([]T, 0, capacity)
+	if capacity == 0 {
+		return out
+	}
 	indexes := make([]int, len(groups))
 
 	for len(out) < target {

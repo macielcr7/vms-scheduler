@@ -29,16 +29,3 @@ func TestWithCorrelationID_IgnoresBlankValue(t *testing.T) {
 		t.Fatalf("CorrelationIDFromContext() = %q", got)
 	}
 }
-
-func TestDetachContext_PreservesCorrelationWithoutCancellation(t *testing.T) {
-	ctx, cancel := context.WithCancel(WithCorrelationID(context.Background(), "corr-1"))
-	cancel()
-
-	detached := DetachContext(ctx)
-	if detached.Err() != nil {
-		t.Fatalf("detached.Err() = %v", detached.Err())
-	}
-	if got := CorrelationIDFromContext(detached); got != "corr-1" {
-		t.Fatalf("CorrelationIDFromContext() = %q", got)
-	}
-}

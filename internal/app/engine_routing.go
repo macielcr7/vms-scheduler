@@ -7,6 +7,8 @@ import (
 
 	routingservice "github.com/macielcr7/vms-scheduler/internal/application/service/routing"
 	"github.com/macielcr7/vms-scheduler/internal/config"
+	requestcontext "github.com/macielcr7/vms-scheduler/internal/domain/entity/common/request_context"
+	leaseentity "github.com/macielcr7/vms-scheduler/internal/domain/entity/lease/dvr_engine_lease"
 	k8sendpointslice "github.com/macielcr7/vms-scheduler/internal/infra/discovery/k8s/endpointslice"
 	singlediscovery "github.com/macielcr7/vms-scheduler/internal/infra/discovery/single"
 	leasedvrgrpcdb "github.com/macielcr7/vms-scheduler/internal/infra/repository/lease/dvr_engine_lease/grpcdb"
@@ -21,9 +23,11 @@ func buildEnginePort(ctx context.Context, cfg config.Config, dbClient *grpcdbsha
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	pool := grpcpool.New(cfg.EngineGRPCDialTimeout)
-	closeFn := func() error { return pool.Close() }
 	leaseRepo := leasedvrgrpcdb.New(dbClient)
+	pool := grpcpool.New(cfg.EngineGRPCDialTimeout, cfg.EngineGRPCIdleTTL, func(ctx context.Context) ([]leaseentity.OwnerCount, error) {
+		return leaseRepo.CountActiveDvrLeasesByOwner(ctx, requestcontext.RequestContext{SourceService: "vms-scheduler"})
+	})
+	closeFn := pool.Close
 	drainProvider := systemconfig.NewEngineDrainProvider(
 		dbClient.System,
 		cfg.EngineDrainingConfigCache,

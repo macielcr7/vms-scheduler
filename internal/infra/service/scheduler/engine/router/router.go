@@ -14,7 +14,7 @@ import (
 )
 
 type clientPool interface {
-	Get(ctx context.Context, addr string) (grpcengine.RawClient, error)
+	Acquire(ctx context.Context, addr string) (grpcengine.RawClient, func(), error)
 }
 
 type leaseLookup interface {
@@ -48,22 +48,17 @@ func (r *Router) StartRecord(ctx context.Context, rctx requestcontext.RequestCon
 	}
 	r.logRouteSelected(rctx, in.Dvr.ID, target)
 
-	client, err := r.client(ctx, target.Addr)
-	if err != nil {
-		return false, "", 0, err
+	call := func(client grpcengine.RawClient) (grpcengine.StartRecordResult, error) {
+		return client.StartRecordRaw(ctx, rctx, in)
 	}
-	resp, err := client.StartRecordRaw(ctx, rctx, in)
+	resp, err := callEngine(ctx, r.Pool, target.Addr, call)
 	if err != nil {
 		return false, "", 0, err
 	}
 
 	if retryAddr := r.retryAddr(ctx, rctx, target.Addr, in.Dvr.ID, resp.OwnershipConflict); retryAddr != "" {
 		r.logRouteRetry(rctx, in.Dvr.ID, target.Addr, retryAddr, resp.OwnershipConflict)
-		retryClient, retryClientErr := r.client(ctx, retryAddr)
-		if retryClientErr != nil {
-			return false, "", 0, retryClientErr
-		}
-		retryResp, retryErr := retryClient.StartRecordRaw(ctx, rctx, in)
+		retryResp, retryErr := callEngine(ctx, r.Pool, retryAddr, call)
 		if retryErr != nil {
 			return false, "", 0, retryErr
 		}
@@ -80,22 +75,17 @@ func (r *Router) DownloadReplay(ctx context.Context, rctx requestcontext.Request
 	}
 	r.logRouteSelected(rctx, in.Dvr.ID, target)
 
-	client, err := r.client(ctx, target.Addr)
-	if err != nil {
-		return false, "", 0, err
+	call := func(client grpcengine.RawClient) (grpcengine.DownloadReplayResult, error) {
+		return client.DownloadReplayRaw(ctx, rctx, in)
 	}
-	resp, err := client.DownloadReplayRaw(ctx, rctx, in)
+	resp, err := callEngine(ctx, r.Pool, target.Addr, call)
 	if err != nil {
 		return false, "", 0, err
 	}
 
 	if retryAddr := r.retryAddr(ctx, rctx, target.Addr, in.Dvr.ID, resp.OwnershipConflict); retryAddr != "" {
 		r.logRouteRetry(rctx, in.Dvr.ID, target.Addr, retryAddr, resp.OwnershipConflict)
-		retryClient, retryClientErr := r.client(ctx, retryAddr)
-		if retryClientErr != nil {
-			return false, "", 0, retryClientErr
-		}
-		retryResp, retryErr := retryClient.DownloadReplayRaw(ctx, rctx, in)
+		retryResp, retryErr := callEngine(ctx, r.Pool, retryAddr, call)
 		if retryErr != nil {
 			return false, "", 0, retryErr
 		}
@@ -134,8 +124,14 @@ func (r *Router) retryAddr(ctx context.Context, rctx requestcontext.RequestConte
 	return addr
 }
 
-func (r *Router) client(ctx context.Context, addr string) (grpcengine.RawClient, error) {
-	return r.Pool.Get(ctx, addr)
+func callEngine[T any](ctx context.Context, pool clientPool, addr string, call func(grpcengine.RawClient) (T, error)) (T, error) {
+	client, release, err := pool.Acquire(ctx, addr)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	defer release()
+	return call(client)
 }
 
 func (r *Router) logRouteSelected(rctx requestcontext.RequestContext, dvrID uint64, target routingservice.EngineTarget) {

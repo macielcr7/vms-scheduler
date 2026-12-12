@@ -87,7 +87,7 @@ func (c *Client) StartRecord(ctx context.Context, rctx requestcontext.RequestCon
 }
 
 func (c *Client) StartRecordRaw(ctx context.Context, rctx requestcontext.RequestContext, in schedulersvc.StartRecordInput) (StartRecordResult, error) {
-	resp, err := c.svc.StartRecord(ctx, &enginepb.StartRecordRequest{
+	req := &enginepb.StartRecordRequest{
 		Context:         toCommonRequestContext(rctx),
 		DvrIp:           in.Dvr.IPAddress,
 		CameraId:        in.CameraID,
@@ -97,7 +97,11 @@ func (c *Client) StartRecordRaw(ctx context.Context, rctx requestcontext.Request
 		FilePath:        in.FilePath,
 		Dvr:             toEngineDvrRuntime(in.Dvr),
 		RecordingId:     in.RecordingID,
-	})
+	}
+	if !in.ScheduledEnd.IsZero() {
+		req.ScheduledEnd = timestamppb.New(in.ScheduledEnd)
+	}
+	resp, err := c.svc.StartRecord(ctx, req)
 	if err != nil {
 		return StartRecordResult{}, mapGRPCError(err)
 	}

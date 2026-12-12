@@ -32,11 +32,20 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.DueScanSchedule == "" || cfg.ReconcileSchedule == "" || cfg.CleanupSchedule == "" || cfg.RebalanceAnalysisSchedule == "" {
 		t.Fatalf("expected scheduler schedules")
 	}
-	if cfg.ScheduleIdempotencyTTLSeconds != 120 {
-		t.Fatalf("ScheduleIdempotencyTTLSeconds=%d want 120", cfg.ScheduleIdempotencyTTLSeconds)
-	}
 	if cfg.RebalanceMinimumActiveLeases <= 0 || cfg.RebalanceMinimumSkew <= 0 {
 		t.Fatalf("expected rebalance thresholds")
+	}
+}
+
+func TestLoadEngineGRPCIdleTTL(t *testing.T) {
+	t.Setenv("RABBITMQ_URL", "amqp://broker:5672/")
+	t.Setenv("ENGINE_GRPC_IDLE_TTL", "37s")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.EngineGRPCIdleTTL != 37*time.Second {
+		t.Fatalf("idle TTL = %v", cfg.EngineGRPCIdleTTL)
 	}
 }
 

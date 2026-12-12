@@ -14,6 +14,7 @@ type StartRecordInput struct {
 	Channel         uint32
 	StreamType      string
 	DurationSeconds uint32
+	ScheduledEnd    time.Time
 	FilePath        string
 	RecordingID     uint64
 }

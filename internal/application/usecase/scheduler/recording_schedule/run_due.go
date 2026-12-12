@@ -1,33 +1,33 @@
+// Package recording_schedule starts durable scheduled recording occurrences.
 package recording_schedule
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/google/uuid"
 
 	appshared "github.com/macielcr7/vms-scheduler/internal/application/service/shared"
 	requestcontext "github.com/macielcr7/vms-scheduler/internal/domain/entity/common/request_context"
 	recordingschedule "github.com/macielcr7/vms-scheduler/internal/domain/entity/scheduler/recording_schedule"
 	repositorycommon "github.com/macielcr7/vms-scheduler/internal/domain/repository/common"
-	idempotencyrepo "github.com/macielcr7/vms-scheduler/internal/domain/repository/idempotency"
 	schedulerrepo "github.com/macielcr7/vms-scheduler/internal/domain/repository/scheduler"
 	schedulersvc "github.com/macielcr7/vms-scheduler/internal/domain/service/scheduler"
 )
 
-const (
-	sourceService         = "vms-scheduler"
-	idempotencyScopeStart = "scheduler.start_record"
-)
+const sourceService = "vms-scheduler"
 
+// ErrInvalidInput describes a misconfigured schedule scan.
 var ErrInvalidInput = errors.New("invalid input")
 
+// RunDueInput allows a caller to supply the cutoff for listing due schedules.
 type RunDueInput struct {
 	Now time.Time
 }
 
+// RunDueOutput summarizes the result of a schedule scan.
 type RunDueOutput struct {
 	Scanned     int
 	Started     int
@@ -36,322 +36,227 @@ type RunDueOutput struct {
 	Failed      int
 }
 
+// RunDueSchedules scans the database and acts on the current recording occurrences.
 type RunDueSchedules struct {
-	Schedules             schedulerrepo.ScheduleRepository
-	Catalog               schedulerrepo.CatalogRepository
-	Media                 schedulerrepo.MediaRepository
-	Engine                schedulersvc.Engine
-	Idempotency           idempotencyrepo.KeyRepository
-	ReleaseRecoveries     *MemoryReleaseRecoveryStore
-	Clock                 appshared.Clock
-	BatchLimit            uint32
-	IdempotencyTTLSeconds uint32
+	Schedules   schedulerrepo.ScheduleRepository
+	Catalog     schedulerrepo.CatalogRepository
+	Engine      schedulersvc.Engine
+	Runs        schedulerrepo.ScheduleRunRepository
+	Clock       appshared.Clock
+	BatchLimit  uint32
+	ItemTimeout time.Duration
 }
 
+// Execute scans due schedules and processes each occurrence independently.
 func (u RunDueSchedules) Execute(ctx context.Context, input RunDueInput) (RunDueOutput, error) {
-	if u.Schedules == nil || u.Catalog == nil || u.Media == nil || u.Engine == nil || u.Idempotency == nil {
+	if u.Schedules == nil || u.Catalog == nil || u.Engine == nil || u.Runs == nil {
 		return RunDueOutput{}, fmt.Errorf("%w: dependencies are required", ErrInvalidInput)
 	}
 
 	now := input.Now.UTC()
 	if now.IsZero() {
-		now = useClock(u.Clock).Now().UTC()
+		clock := u.Clock
+		if clock == nil {
+			clock = appshared.SystemClock{}
+		}
+		now = clock.Now().UTC()
 	}
-
-	items, err := u.Schedules.ListDue(ctx, baseRequestContext(ctx, ""), now, normalizeLimit(u.BatchLimit))
+	limit := schedulersvc.NormalizeBatchLimit(u.BatchLimit)
+	scanStarted := time.Now()
+	items, err := u.Schedules.ListDue(ctx, requestContext(ctx, ""), now, limit)
 	if err != nil {
 		return RunDueOutput{}, err
 	}
 
 	output := RunDueOutput{Scanned: len(items)}
+	itemTimeout := u.ItemTimeout
+	if itemTimeout <= 0 {
+		itemTimeout = 10 * time.Second
+	}
 	var itemErrors []error
-
 	for _, schedule := range items {
-		itemOutput, itemErr := u.handleSchedule(ctx, schedule.Normalize(), now)
-		output.Started += itemOutput.Started
-		output.Initialized += itemOutput.Initialized
-		output.Skipped += itemOutput.Skipped
-		output.Failed += itemOutput.Failed
-		if itemErr != nil {
-			itemErrors = append(itemErrors, fmt.Errorf("schedule %d: %w", schedule.ID, itemErr))
+		if err := ctx.Err(); err != nil {
+			itemErrors = append(itemErrors, err)
+			break
+		}
+		itemCtx, cancel := context.WithTimeout(ctx, itemTimeout)
+		item, err := u.handleSchedule(itemCtx, schedule.Normalize(), now.Add(time.Since(scanStarted)))
+		cancel()
+		output.Started += item.Started
+		output.Initialized += item.Initialized
+		output.Skipped += item.Skipped
+		output.Failed += item.Failed
+		if err != nil {
+			itemErrors = append(itemErrors, fmt.Errorf("schedule %d: %w", schedule.ID, err))
 		}
 	}
-
 	return output, errors.Join(itemErrors...)
 }
 
 func (u RunDueSchedules) handleSchedule(ctx context.Context, schedule recordingschedule.Schedule, now time.Time) (RunDueOutput, error) {
-	occurrence, err := schedulersvc.CalculateOccurrence(schedule, now)
-	if err != nil {
-		return RunDueOutput{Failed: 1}, err
-	}
-
-	if occurrence.InitializeOnly {
-		if err := u.Schedules.UpdateRun(ctx, baseRequestContext(ctx, ""), schedule.ID, nil, occurrence.NextRun); err != nil {
+	if schedule.NextRunTime.IsZero() {
+		occurrence, err := schedulersvc.CalculateOccurrence(schedule, now)
+		if err != nil {
 			return RunDueOutput{Failed: 1}, err
+		}
+		initialized, err := u.Runs.InitializeCursor(ctx, requestContext(ctx, ""), schedule.ID, occurrence.ScheduledStart)
+		if err != nil {
+			return RunDueOutput{Failed: 1}, err
+		}
+		if !initialized {
+			return RunDueOutput{Skipped: 1}, nil
 		}
 		return RunDueOutput{Initialized: 1}, nil
 	}
-
-	if !occurrence.Due {
+	if schedule.NextRunTime.After(now) {
 		return RunDueOutput{Skipped: 1}, nil
 	}
 
-	idempotencyKey := buildScheduleKey(schedule.ID, occurrence.ScheduledStart)
-	if err := u.retryPendingRelease(ctx, idempotencyKey); err != nil {
-		return RunDueOutput{Failed: 1}, err
+	ref := schedulerrepo.ScheduleRunRef{
+		ScheduleID:     schedule.ID,
+		ScheduledStart: schedule.NextRunTime.UTC(),
+		AttemptToken:   uuid.NewString(),
 	}
-	rctx := baseRequestContext(ctx, idempotencyKey)
-	status, _, err := u.Idempotency.AcquireIdempotencyKey(
-		ctx,
-		rctx,
-		idempotencyScopeStart,
-		idempotencyKey,
-		hashScheduleRequest(schedule, occurrence),
-		normalizeTTL(u.IdempotencyTTLSeconds),
-	)
+	rctx := requestContext(ctx, ref.AttemptToken)
+	claim, err := u.Runs.Claim(ctx, rctx, ref)
 	if err != nil {
 		return RunDueOutput{Failed: 1}, err
 	}
-
-	switch status {
-	case idempotencyrepo.AcquireStatusAcquired:
-		if occurrence.Policy == schedulersvc.OccurrencePolicyMissed {
-			return u.finalizeTerminalOutcome(ctx, rctx, schedule, occurrence, RunDueOutput{Skipped: 1}, map[string]any{
-				"status": "skipped",
-				"reason": "occurrence_missed",
-			})
-		}
-		return u.handleAcquired(ctx, rctx, schedule, occurrence)
-	case idempotencyrepo.AcquireStatusAlreadyCompleted:
-		u.forgetPendingRelease(idempotencyKey)
-		if err := u.Schedules.UpdateRun(ctx, baseRequestContext(ctx, ""), schedule.ID, timePtr(occurrence.ScheduledStart), occurrence.NextRun); err != nil {
-			return RunDueOutput{Failed: 1}, err
-		}
+	switch claim.Status {
+	case schedulerrepo.ScheduleRunBusy, schedulerrepo.ScheduleRunStale:
 		return RunDueOutput{Skipped: 1}, nil
-	case idempotencyrepo.AcquireStatusAlreadyInProgress:
-		return RunDueOutput{Skipped: 1}, nil
+	case schedulerrepo.ScheduleRunAcquired:
 	default:
-		return RunDueOutput{Failed: 1}, fmt.Errorf("unexpected acquire status: %d", status)
+		return RunDueOutput{Failed: 1}, fmt.Errorf("unexpected schedule run claim %q", claim.Status)
 	}
+
+	schedule.StartTime = claim.StartTime
+	schedule.EndTime = claim.EndTime
+	schedule.DaysOfWeek = claim.DaysOfWeek
+	return u.handleClaim(ctx, rctx, ref, schedule, claim)
 }
 
-func (u RunDueSchedules) handleAcquired(ctx context.Context, rctx requestcontext.RequestContext, schedule recordingschedule.Schedule, occurrence schedulersvc.Occurrence) (RunDueOutput, error) {
-	dvr, err := u.Catalog.GetDvrRuntime(ctx, rctx, schedule.DvrID)
+func (u RunDueSchedules) handleClaim(ctx context.Context, rctx requestcontext.RequestContext, ref schedulerrepo.ScheduleRunRef, schedule recordingschedule.Schedule, claim schedulerrepo.ScheduleRunClaim) (RunDueOutput, error) {
+	if claim.Outcome != "" {
+		return u.finish(ctx, rctx, ref, schedule, claim.DatabaseTime, claim.Outcome, "recovered_outcome", false)
+	}
+	if !claim.DatabaseTime.Before(claim.ScheduledEnd) {
+		// Consult the durable recording before resolving an expired occurrence.
+		prepared, err := u.Runs.Prepare(ctx, rctx, ref, schedule.RetentionDays)
+		if err != nil {
+			return runError(err)
+		}
+		outcome := prepared.Outcome
+		if outcome == "" {
+			outcome = schedulerrepo.ScheduleRunSkipped
+		}
+		return u.finish(ctx, rctx, ref, schedule, prepared.DatabaseTime, outcome, "occurrence_missed", false)
+	}
+
+	dvr, err := u.Catalog.GetDvrRuntime(ctx, rctx, claim.DvrID)
 	if err != nil {
-		return u.releaseRetryableFailure(ctx, rctx, "load_dvr_runtime_failed", err)
+		return u.release(ctx, rctx, ref, err)
 	}
-	camera, err := u.Catalog.GetCamera(ctx, rctx, schedule.CameraID)
+	camera, err := u.Catalog.GetCamera(ctx, rctx, claim.CameraID)
 	if err != nil {
-		return u.releaseRetryableFailure(ctx, rctx, "load_camera_failed", err)
+		return u.release(ctx, rctx, ref, err)
+	}
+	if (camera.DvrID != 0 && camera.DvrID != claim.DvrID) || camera.Status != "active" || !camera.RecordingEnabled {
+		return u.finish(ctx, rctx, ref, schedule, claim.DatabaseTime, schedulerrepo.ScheduleRunSkipped, "camera_not_recordable", false)
 	}
 
-	if camera.Status != "active" || !camera.RecordingEnabled {
-		return u.finalizeTerminalOutcome(ctx, rctx, schedule, occurrence, RunDueOutput{Skipped: 1}, map[string]any{
-			"status": "skipped",
-			"reason": "camera_not_recordable",
-			"camera": camera.ID,
-		})
-	}
-
-	durationSeconds := uint32(occurrence.Duration / time.Second)
-	if durationSeconds == 0 {
-		return u.finalizeTerminalOutcome(ctx, rctx, schedule, occurrence, RunDueOutput{Skipped: 1}, map[string]any{
-			"status": "skipped",
-			"reason": "remaining_window_too_short",
-		})
-	}
-
-	recording, err := u.Media.CreateScheduledRecording(ctx, rctx, schedulerrepo.CreateScheduledRecordingInput{
-		DvrID:           schedule.DvrID,
-		CameraID:        schedule.CameraID,
-		UserID:          schedule.UserID,
-		ScheduleID:      schedule.ID,
-		RetentionDays:   schedule.RetentionDays,
-		StartTime:       occurrence.EffectiveStart,
-		EndTime:         occurrence.EffectiveEnd,
-		DurationSeconds: durationSeconds,
-	})
+	prepareStarted := time.Now()
+	prepared, err := u.Runs.Prepare(ctx, rctx, ref, schedule.RetentionDays)
 	if err != nil {
-		return u.releaseRetryableFailure(ctx, rctx, "create_recording_failed", err)
+		return runError(err)
+	}
+	if prepared.Outcome != "" {
+		return u.finish(ctx, rctx, ref, schedule, prepared.DatabaseTime, prepared.Outcome, "recording_resolved", false)
+	}
+	if prepared.RecordingID == 0 || prepared.FilePath == "" || prepared.DurationSeconds == 0 {
+		return RunDueOutput{Failed: 1}, errors.New("schedule run preparation did not return a recording")
 	}
 
-	accepted, message, _, err := u.Engine.StartRecord(ctx, rctx, schedulersvc.StartRecordInput{
+	windowDeadline := prepareStarted.Add(claim.ScheduledEnd.Sub(prepared.DatabaseTime))
+	leaseDeadline := prepareStarted.Add(prepared.LeaseExpiresAt.Sub(prepared.DatabaseTime))
+	windowRemaining := time.Until(windowDeadline)
+	if windowRemaining < time.Second {
+		return u.finish(ctx, rctx, ref, schedule, prepared.DatabaseTime.Add(time.Since(prepareStarted)), schedulerrepo.ScheduleRunSkipped, "occurrence_missed", false)
+	}
+	deadline := windowDeadline
+	if leaseDeadline.Before(deadline) {
+		deadline = leaseDeadline
+	}
+	startCtx, cancel := context.WithDeadline(ctx, deadline)
+	if err := startCtx.Err(); err != nil {
+		cancel()
+		return RunDueOutput{Failed: 1}, err
+	}
+	accepted, message, recordingID, err := u.Engine.StartRecord(startCtx, rctx, schedulersvc.StartRecordInput{
 		Dvr:             dvr,
 		CameraID:        camera.ID,
 		Channel:         camera.Channel,
 		StreamType:      camera.StreamType,
-		DurationSeconds: durationSeconds,
-		FilePath:        recording.FilePath,
-		RecordingID:     recording.ID,
+		DurationSeconds: min(prepared.DurationSeconds, uint32(windowRemaining/time.Second)),
+		ScheduledEnd:    claim.ScheduledEnd,
+		FilePath:        prepared.FilePath,
+		RecordingID:     prepared.RecordingID,
 	})
-	if err != nil || !accepted {
-		_ = u.Media.UpdateRecordingStatus(appshared.DetachContext(ctx), baseRequestContext(ctx, ""), recording.ID, "failed")
-		failErr := err
-		if failErr == nil {
-			failErr = fmt.Errorf("engine rejected start_record: %s", message)
-		}
-		return u.releaseRetryableFailure(ctx, rctx, "start_record_failed", failErr)
+	cancel()
+	if err != nil {
+		// A transport error can hide an acceptance. Keep the recording and let
+		// the short reservation expire before another attempt sends the same ID.
+		return RunDueOutput{Failed: 1}, err
 	}
-
-	_ = u.Media.UpdateRecordingStatus(appshared.DetachContext(ctx), baseRequestContext(ctx, ""), recording.ID, "processing")
-
-	return u.finalizeTerminalOutcome(ctx, rctx, schedule, occurrence, RunDueOutput{Started: 1}, map[string]any{
-		"status":       "started",
-		"recording_id": recording.ID,
-	})
+	if !accepted {
+		rejection := fmt.Errorf("engine rejected start_record: %s", message)
+		switch message {
+		case "recording_transition_in_progress", "media_finalization_in_progress", "media_finalization_path_in_use":
+			return RunDueOutput{Failed: 1}, rejection
+		default:
+			return u.release(ctx, rctx, ref, rejection)
+		}
+	}
+	if recordingID != prepared.RecordingID {
+		return RunDueOutput{Failed: 1}, fmt.Errorf("engine acknowledged recording %d, expected %d", recordingID, prepared.RecordingID)
+	}
+	return u.finish(ctx, rctx, ref, schedule, prepared.DatabaseTime, schedulerrepo.ScheduleRunStarted, "", true)
 }
 
-func (u RunDueSchedules) releaseRetryableFailure(ctx context.Context, rctx requestcontext.RequestContext, reason string, err error) (RunDueOutput, error) {
-	failMessage := reason
+func (u RunDueSchedules) finish(ctx context.Context, rctx requestcontext.RequestContext, ref schedulerrepo.ScheduleRunRef, schedule recordingschedule.Schedule, now time.Time, outcome schedulerrepo.ScheduleRunOutcome, reason string, started bool) (RunDueOutput, error) {
+	next, err := schedulersvc.NextUnexpiredOccurrence(schedule, ref.ScheduledStart, now)
 	if err != nil {
-		failMessage = fmt.Sprintf("%s: %v", reason, err)
+		return RunDueOutput{Failed: 1}, err
 	}
-	if failErr := u.Idempotency.ReleaseIdempotencyKey(ctx, rctx, idempotencyScopeStart, rctx.IdempotencyKey, failMessage); failErr != nil {
-		if !errors.Is(failErr, repositorycommon.ErrNotFound) {
-			u.rememberPendingRelease(rctx, failMessage)
-		}
-		return RunDueOutput{Failed: 1}, errors.Join(err, failErr)
+	err = u.Runs.Finish(ctx, rctx, schedulerrepo.FinishScheduleRun{Ref: ref, Outcome: outcome, Reason: reason, NextRun: next})
+	if err != nil {
+		return runError(err)
 	}
-	u.forgetPendingRelease(rctx.IdempotencyKey)
+	if started {
+		return RunDueOutput{Started: 1}, nil
+	}
+	return RunDueOutput{Skipped: 1}, nil
+}
+
+func (u RunDueSchedules) release(ctx context.Context, rctx requestcontext.RequestContext, ref schedulerrepo.ScheduleRunRef, cause error) (RunDueOutput, error) {
+	err := u.Runs.Release(ctx, rctx, ref)
+	if errors.Is(err, repositorycommon.ErrConflict) {
+		err = nil
+	}
+	return RunDueOutput{Failed: 1}, errors.Join(cause, err)
+}
+
+func runError(err error) (RunDueOutput, error) {
+	if errors.Is(err, repositorycommon.ErrConflict) {
+		return RunDueOutput{Skipped: 1}, nil
+	}
 	return RunDueOutput{Failed: 1}, err
 }
 
-func (u RunDueSchedules) finalizeTerminalOutcome(ctx context.Context, rctx requestcontext.RequestContext, schedule recordingschedule.Schedule, occurrence schedulersvc.Occurrence, output RunDueOutput, response map[string]any) (RunDueOutput, error) {
-	u.forgetPendingRelease(rctx.IdempotencyKey)
-	payload := map[string]any{
-		"schedule_id":     schedule.ID,
-		"policy":          string(occurrence.Policy),
-		"scheduled_start": occurrence.ScheduledStart.UTC().Format(time.RFC3339),
-		"scheduled_end":   occurrence.ScheduledEnd.UTC().Format(time.RFC3339),
-	}
-	if !occurrence.EffectiveStart.IsZero() {
-		payload["effective_start"] = occurrence.EffectiveStart.UTC().Format(time.RFC3339Nano)
-	}
-	if !occurrence.EffectiveEnd.IsZero() {
-		payload["effective_end"] = occurrence.EffectiveEnd.UTC().Format(time.RFC3339Nano)
-	}
-	for key, value := range response {
-		payload[key] = value
-	}
-
-	var errs []error
-	if err := u.Idempotency.CompleteIdempotencyKey(ctx, rctx, idempotencyScopeStart, rctx.IdempotencyKey, payload); err != nil {
-		errs = append(errs, err)
-	}
-	if err := u.Schedules.UpdateRun(ctx, baseRequestContext(ctx, ""), schedule.ID, timePtr(occurrence.ScheduledStart), occurrence.NextRun); err != nil {
-		errs = append(errs, err)
-	}
-	return output, errors.Join(errs...)
-}
-
-func (u RunDueSchedules) retryPendingRelease(ctx context.Context, idempotencyKey string) error {
-	if u.ReleaseRecoveries == nil {
-		return nil
-	}
-
-	recovery, ok := u.ReleaseRecoveries.Load(idempotencyScopeStart, idempotencyKey)
-	if !ok {
-		return nil
-	}
-
-	rctx := requestcontext.RequestContext{
-		IdempotencyKey: idempotencyKey,
-		SourceService:  sourceService,
-	}
-	if recovery.OwnerToken != "" {
-		rctx.CorrelationID = appshared.CorrelationIDFromContext(ctx)
-		rctx.RequestID = recovery.OwnerToken
-	}
-
-	if err := u.Idempotency.ReleaseIdempotencyKey(ctx, rctx, idempotencyScopeStart, idempotencyKey, recovery.ErrorMessage); err != nil {
-		if errors.Is(err, repositorycommon.ErrNotFound) {
-			u.forgetPendingRelease(idempotencyKey)
-			return nil
-		}
-		return fmt.Errorf("recover pending idempotency release %s: %w", idempotencyKey, err)
-	}
-
-	u.forgetPendingRelease(idempotencyKey)
-	return nil
-}
-
-func baseRequestContext(ctx context.Context, idempotencyKey string) requestcontext.RequestContext {
+func requestContext(ctx context.Context, attemptToken string) requestcontext.RequestContext {
 	return requestcontext.RequestContext{
-		CorrelationID:  appshared.CorrelationIDFromContext(ctx),
-		IdempotencyKey: idempotencyKey,
-		SourceService:  sourceService,
+		CorrelationID: appshared.CorrelationIDFromContext(ctx),
+		RequestID:     attemptToken,
+		SourceService: sourceService,
 	}
-}
-
-func buildScheduleKey(scheduleID uint64, start time.Time) string {
-	return fmt.Sprintf("schedule:%d:%s", scheduleID, start.UTC().Format(time.RFC3339))
-}
-
-func hashScheduleRequest(schedule recordingschedule.Schedule, occurrence schedulersvc.Occurrence) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%d|%d|%d|%s|%s|%s|%s",
-		schedule.ID,
-		schedule.DvrID,
-		schedule.CameraID,
-		schedule.UserID,
-		occurrence.ScheduledStart.UTC().Format(time.RFC3339),
-		occurrence.ScheduledEnd.UTC().Format(time.RFC3339),
-		schedule.StartTime,
-		schedule.EndTime,
-	)))
-	return hex.EncodeToString(sum[:])
-}
-
-func normalizeTTL(ttl uint32) uint32 {
-	if ttl == 0 {
-		return 120
-	}
-	return ttl
-}
-
-func normalizeLimit(limit uint32) uint32 {
-	if limit == 0 {
-		return 100
-	}
-	return limit
-}
-
-func timePtr(value time.Time) *time.Time {
-	if value.IsZero() {
-		return nil
-	}
-	return &value
-}
-
-func useClock(clock appshared.Clock) appshared.Clock {
-	if clock == nil {
-		return appshared.SystemClock{}
-	}
-	return clock
-}
-
-func (u RunDueSchedules) rememberPendingRelease(rctx requestcontext.RequestContext, errorMessage string) {
-	if u.ReleaseRecoveries == nil || rctx.IdempotencyKey == "" {
-		return
-	}
-	u.ReleaseRecoveries.Remember(
-		idempotencyScopeStart,
-		rctx.IdempotencyKey,
-		ownerToken(rctx),
-		errorMessage,
-	)
-}
-
-func (u RunDueSchedules) forgetPendingRelease(idempotencyKey string) {
-	if u.ReleaseRecoveries == nil || idempotencyKey == "" {
-		return
-	}
-	u.ReleaseRecoveries.Forget(idempotencyScopeStart, idempotencyKey)
-}
-
-func ownerToken(rctx requestcontext.RequestContext) string {
-	if rctx.RequestID != "" {
-		return rctx.RequestID
-	}
-	return rctx.CorrelationID
 }

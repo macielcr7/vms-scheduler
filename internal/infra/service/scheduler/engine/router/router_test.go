@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	routingservice "github.com/macielcr7/vms-scheduler/internal/application/service/routing"
@@ -29,11 +30,20 @@ func (l leaseStub) GetDvrLease(context.Context, requestcontext.RequestContext, u
 }
 
 type poolStub struct {
-	getFn func(context.Context, string) (grpcengine.RawClient, error)
+	getFn     func(context.Context, string) (grpcengine.RawClient, error)
+	releaseFn func(string)
 }
 
-func (p poolStub) Get(ctx context.Context, addr string) (grpcengine.RawClient, error) {
-	return p.getFn(ctx, addr)
+func (p poolStub) Acquire(ctx context.Context, addr string) (grpcengine.RawClient, func(), error) {
+	client, err := p.getFn(ctx, addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	return client, func() {
+		if p.releaseFn != nil {
+			p.releaseFn(addr)
+		}
+	}, nil
 }
 
 type endpointStub struct {
@@ -203,5 +213,32 @@ func TestRouterDownloadReplayRetriesOnOwnershipConflict(t *testing.T) {
 	}
 	if firstCalled != 1 || secondCalled != 1 {
 		t.Fatalf("unexpected call counts first=%d second=%d", firstCalled, secondCalled)
+	}
+}
+
+func TestRouterReleasesConnectionsOnRetryError(t *testing.T) {
+	retryErr := errors.New("replay failed")
+	var released []string
+	r := Router{
+		Directory: directoryStub{targets: []routingservice.EngineTarget{{EngineID: "first", Addr: "first:50052"}}},
+		Pool: poolStub{
+			getFn: func(_ context.Context, addr string) (grpcengine.RawClient, error) {
+				return endpointStub{downloadReplayFn: func(context.Context, requestcontext.RequestContext, schedulersvc.DownloadReplayInput) (grpcengine.DownloadReplayResult, error) {
+					if addr == "first:50052" {
+						return grpcengine.DownloadReplayResult{OwnershipConflict: &grpcengine.OwnershipConflict{OwnerAddr: "retry:50052"}}, nil
+					}
+					return grpcengine.DownloadReplayResult{}, retryErr
+				}}, nil
+			},
+			releaseFn: func(addr string) { released = append(released, addr) },
+		},
+		RetryMax: 1,
+	}
+	_, _, _, err := r.DownloadReplay(t.Context(), requestcontext.RequestContext{}, schedulersvc.DownloadReplayInput{Dvr: runtimeentity.Dvr{ID: 1}})
+	if !errors.Is(err, retryErr) {
+		t.Fatalf("DownloadReplay error = %v", err)
+	}
+	if len(released) != 2 || released[0] != "first:50052" || released[1] != "retry:50052" {
+		t.Fatalf("released %v, wanted primary then retry", released)
 	}
 }

@@ -7,9 +7,10 @@ import (
 	"os"
 	"regexp"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/macielcr7/vms-scheduler/internal/config"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -39,6 +40,9 @@ func NewKubernetesLeaseElectionForName(cfg config.Config, logger *slog.Logger, l
 	if err != nil {
 		return nil, err
 	}
+	if cfg.LeaseRetryPeriod > 0 && (restConfig.Timeout == 0 || cfg.LeaseRetryPeriod < restConfig.Timeout) {
+		restConfig.Timeout = cfg.LeaseRetryPeriod
+	}
 	clientset, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {
 		return nil, fmt.Errorf("build kubernetes client: %w", err)
@@ -57,7 +61,7 @@ func NewKubernetesLeaseElectionForName(cfg config.Config, logger *slog.Logger, l
 		logger:        useLogger(logger),
 		leaseName:     normalizeLeaseName(leaseName),
 		namespace:     namespace,
-		identity:      identity,
+		identity:      identity + "/" + uuid.NewString(),
 		leaseDuration: cfg.LeaseDuration,
 		renewDeadline: cfg.LeaseRenewDeadline,
 		retryPeriod:   cfg.LeaseRetryPeriod,
@@ -115,50 +119,46 @@ func (e *KubernetesLeaseElection) Run(ctx context.Context, onLeading func(contex
 		},
 	}
 
-	var started atomic.Bool
-	errCh := make(chan error, 1)
-
-	leaderelection.RunOrDie(runCtx, leaderelection.LeaderElectionConfig{
-		Lock:            lock,
-		Name:            e.leaseName,
-		LeaseDuration:   e.leaseDuration,
-		RenewDeadline:   e.renewDeadline,
-		RetryPeriod:     e.retryPeriod,
-		ReleaseOnCancel: true,
+	var gate sync.Mutex
+	accepting := true
+	type result struct {
+		err      error
+		finished bool
+	}
+	var drained chan result
+	elector, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
+		Lock:          lock,
+		Name:          e.leaseName,
+		LeaseDuration: e.leaseDuration,
+		RenewDeadline: e.renewDeadline,
+		RetryPeriod:   e.retryPeriod,
+		// client-go can release before its asynchronous leader callback returns.
+		ReleaseOnCancel: false,
 		Callbacks: leaderelection.LeaderCallbacks{
 			OnStartedLeading: func(leadCtx context.Context) {
-				started.Store(true)
+				gate.Lock()
+				if !accepting || leadCtx.Err() != nil {
+					gate.Unlock()
+					return
+				}
+				done := make(chan result, 1)
+				drained = done
+				gate.Unlock()
 				e.logger.Info("scheduler leadership acquired",
 					"event", "SCHEDULER_LEASE_ACQUIRED",
 					"lease_name", e.leaseName,
 					"namespace", e.namespace,
 					"identity", e.identity,
 				)
-				if err := onLeading(leadCtx); err != nil && leadCtx.Err() == nil {
-					select {
-					case errCh <- err:
-					default:
-					}
+				err := onLeading(leadCtx)
+				if leadCtx.Err() == nil {
+					done <- result{err: err, finished: true}
 					cancel()
+				} else {
+					done <- result{}
 				}
 			},
-			OnStoppedLeading: func() {
-				if started.Load() {
-					e.logger.Warn("scheduler leadership stopped",
-						"event", "SCHEDULER_LEASE_RELEASED",
-						"lease_name", e.leaseName,
-						"namespace", e.namespace,
-						"identity", e.identity,
-					)
-					return
-				}
-				e.logger.Info("scheduler leadership not acquired before stop",
-					"event", "SCHEDULER_LEASE_STANDBY_STOPPED",
-					"lease_name", e.leaseName,
-					"namespace", e.namespace,
-					"identity", e.identity,
-				)
-			},
+			OnStoppedLeading: func() {},
 			OnNewLeader: func(identity string) {
 				identity = strings.TrimSpace(identity)
 				if identity == "" || identity == e.identity {
@@ -174,13 +174,50 @@ func (e *KubernetesLeaseElection) Run(ctx context.Context, onLeading func(contex
 			},
 		},
 	})
+	if err != nil {
+		return fmt.Errorf("configure scheduler lease %s: %w", e.leaseName, err)
+	}
+	elector.Run(runCtx)
 
-	select {
-	case err := <-errCh:
-		return err
-	default:
+	gate.Lock()
+	accepting = false
+	done := drained
+	gate.Unlock()
+	if done == nil {
 		return nil
 	}
+	outcome := <-done
+	if ctx.Err() != nil || outcome.finished {
+		// On graceful shutdown the callback has already drained. A lost
+		// election falls back to natural expiration of its last renewal.
+		if err := e.releaseLease(ctx); err != nil {
+			e.logger.Warn("scheduler lease release failed", "lease_name", e.leaseName, "err", err)
+		}
+	}
+	return outcome.err
+}
+
+func (e *KubernetesLeaseElection) releaseLease(ctx context.Context) error {
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(e.retryPeriod, 2*time.Second))
+	defer cancel()
+	leases := e.clientset.CoordinationV1().Leases(e.namespace)
+	lease, err := leases.Get(releaseCtx, e.leaseName, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != e.identity {
+		return nil
+	}
+	holder, duration, now := "", int32(1), metav1.NowMicro()
+	lease.Spec.HolderIdentity = &holder
+	lease.Spec.LeaseDurationSeconds = &duration
+	lease.Spec.RenewTime = &now
+	// The resource version obtained by Get prevents releasing a successor.
+	if _, err := leases.Update(releaseCtx, lease, metav1.UpdateOptions{}); err != nil {
+		return err
+	}
+	e.logger.Info("scheduler lease released", "event", "SCHEDULER_LEASE_RELEASED", "lease_name", e.leaseName, "identity", e.identity)
+	return nil
 }
 
 func schedulerIdentity(podName string) (string, error) {

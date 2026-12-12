@@ -163,3 +163,30 @@ func isoWeekday(day time.Weekday) uint32 {
 	}
 	return uint32(day)
 }
+
+// NextUnexpiredOccurrence returns the first occurrence after completedStart
+// whose window has not elapsed, including an overnight window still in progress.
+func NextUnexpiredOccurrence(schedule recordingschedule.Schedule, completedStart, now time.Time) (time.Time, error) {
+	schedule = schedule.Normalize()
+	startTOD, err := parseClock(schedule.StartTime)
+	if err != nil {
+		return time.Time{}, err
+	}
+	endTOD, err := parseClock(schedule.EndTime)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	reference := completedStart.UTC().Add(time.Second)
+	if oldestPossible := now.UTC().Add(-24 * time.Hour); oldestPossible.After(reference) {
+		reference = oldestPossible
+	}
+	next, err := nextOccurrenceAfter(schedule, reference)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !now.Before(applyEnd(next, startTOD, endTOD)) {
+		return nextOccurrenceAfter(schedule, next.Add(time.Second))
+	}
+	return next, nil
+}
