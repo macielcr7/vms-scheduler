@@ -1,10 +1,10 @@
 # vms-scheduler
 
-O Scheduler executa jobs periódicos do VMS para gravação, conversão, retenção e saúde dos dispositivos. Também analisa a distribuição de leases dos Engines. Os contratos gRPC são publicados em [vms-proto-go v0.2.0](https://github.com/macielcr7/vms-proto-go/tree/v0.2.0).
+O Scheduler executa jobs periódicos do VMS para gravação, conversão, retenção e saúde dos dispositivos. Também analisa a distribuição de leases dos Engines. Os contratos gRPC são publicados em [vms-proto-go v0.3.0](https://github.com/macielcr7/vms-proto-go/tree/v0.3.0).
 
 ## Dependências
 
-- [vms-database v0.2.0](https://github.com/macielcr7/vms-database/tree/v0.2.0), com MySQL e migrations aplicadas.
+- [vms-database v0.3.0](https://github.com/macielcr7/vms-database/tree/v0.3.0), com MySQL e migrations aplicadas.
 - Um Engine que verifica o estado persistido antes de iniciar a mídia e respeita o fim absoluto da janela agendada.
 - RabbitMQ acessível pelo Scheduler e pelo consumidor de conversão, como [vms-convert](https://github.com/macielcr7/vms-convert).
 - O mesmo armazenamento de mídia usado pelo Engine e pelo Convert, localmente compartilhado ou em object storage compatível com S3.
@@ -57,4 +57,4 @@ go vet ./...
 bash scripts/smoke.sh
 ```
 
-O smoke requer Bash, Docker Compose e acesso às imagens e ao repositório público do Database. Ele cria uma stack isolada com MySQL, migrations e Database `v0.2.0`, RabbitMQ e um Engine gRPC simulado. Confere a criação da gravação e a chamada ao Engine, a mensagem de reconciliação no broker e o estado no banco, além da remoção de um registro e seus arquivos expirados. Use `VMS_DATABASE_BUILD_CONTEXT` para testar um checkout do Database antes da publicação.
+O smoke requer Bash, Docker Compose e acesso às imagens e ao repositório público do Database. Ele cria uma stack isolada com MySQL, migrations e Database `v0.3.0`, RabbitMQ e um Engine gRPC simulado. Confere a criação da gravação e a chamada ao Engine, a mensagem de reconciliação no broker e o estado no banco, além da remoção de um registro e seus arquivos expirados. Use `VMS_DATABASE_BUILD_CONTEXT` para testar um checkout do Database antes da publicação.

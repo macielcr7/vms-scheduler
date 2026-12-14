@@ -105,3 +105,16 @@ O Database controla a posse de ocorrências agendadas em 45 segundos. Para pedid
 - No Compose, `SCHEDULER_HTTP_HOST_PORT` controla a porta publicada em `127.0.0.1`, e `MEDIA_HOST_PATH` controla o diretório montado no container. Mantenha `PORT=8091` para corresponder ao mapeamento publicado.
 - Se você mudar para `MEDIA_STORAGE_DRIVER=s3`, ajuste também `vms-engine` e `vms-convert`.
 - `ENGINE_ROUTING_MODE`, listas de drain e parâmetros de rebalance precisam refletir a mesma estratégia operacional usada no `vms-gateway`.
+
+## Cobertura de gravações
+
+No Compose, defina estas opções no arquivo local `.env`. A recuperação automática vem desativada. Ao atualizar, disponibilize primeiro o Database com o novo contrato.
+
+| Variável | Uso | Padrão | Descrição |
+| --- | --- | --- | --- |
+| `SCHEDULER_RECORDING_COVERAGE_ENABLED` | Opcional | `true` | Registra o job de verificação de cobertura. Desabilite durante a atualização se o Database ainda não oferecer o RPC `ReconcileRecordingCoverage`. |
+| `SCHEDULER_RECORDING_COVERAGE_SCHEDULE` | Opcional | `@every 1m` | Frequência da verificação, com uma chamada ao Database por execução e sem sobreposição. |
+| `SCHEDULER_RECORDING_COVERAGE_GRACE_SECONDS` | Opcional | `120` | Carência em segundos após o fim previsto da gravação. O valor é limitado ao intervalo de 30 a 3.600 segundos. |
+| `SCHEDULER_RECORDING_AUTO_RECOVERY_LIMIT` | Opcional | `0` | Teto global de recuperações automáticas simultâneas entre réplicas (1 a 16, no máximo uma por DVR). Inclui pedidos na fila, download e conversão. Com `0` o monitor não abre novos pedidos automáticos. Requer cobertura, gravação por período e conversão automática habilitadas. |
+| `SCHEDULER_RECORDING_AUTO_RECOVERY_MAX_SECONDS` | Opcional | `900` | Duração máxima, em segundos, da lacuna elegível para recuperação automática. Com o limite maior que zero, configure um valor de 1 a 3.600. Janelas maiores ficam para avaliação manual. |
+| `SCHEDULER_RECORDING_AUTO_RECOVERY_CAMERA_IDS` | Opcional | vazio | Lista CSV de IDs positivos de câmeras. Vazio permite todas as câmeras elegíveis. Informe até 256 IDs distintos para restringir a recuperação. |

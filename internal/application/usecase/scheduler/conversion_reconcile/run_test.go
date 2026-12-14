@@ -137,7 +137,7 @@ func TestReconcileFailedPublishIsRetriedFromQueuedState(t *testing.T) {
 func TestReconcileRetriesCompletedCleanupAfterLostPublishResponse(t *testing.T) {
 	current := conversionRow("replay", 7, "completed", 4)
 	current.Job.SourceFrameRate = "12/1"
-	current.Job.TargetFilePath = "replay/7.g4.mp4"
+	current.Job.TargetFilePath = "replay/.conversion/4/7.mp4"
 	media := &fakeMediaRepo{now: time.Now(), rows: []*fakeConversionRow{current}}
 	lostResponse := errors.New("publish response lost")
 	publisher := &fakePublisher{publish: func(job conversioncandidate.Candidate) error {

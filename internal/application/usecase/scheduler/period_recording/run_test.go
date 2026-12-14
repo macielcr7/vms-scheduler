@@ -60,7 +60,8 @@ func (f *runFake) FinishPeriodRun(_ context.Context, _ requestcontext.RequestCon
 
 type catalogFake struct {
 	repo.CatalogRepository
-	camera *runtimeentity.Camera
+	camera          *runtimeentity.Camera
+	afterCameraRead func()
 }
 
 func (catalogFake) GetDvrRuntime(context.Context, requestcontext.RequestContext, uint64) (runtimeentity.Dvr, error) {
@@ -68,7 +69,11 @@ func (catalogFake) GetDvrRuntime(context.Context, requestcontext.RequestContext,
 }
 func (f catalogFake) GetCamera(context.Context, requestcontext.RequestContext, uint64) (runtimeentity.Camera, error) {
 	if f.camera != nil {
-		return *f.camera, nil
+		camera := *f.camera
+		if f.afterCameraRead != nil {
+			f.afterCameraRead()
+		}
+		return camera, nil
 	}
 	return runtimeentity.Camera{ID: 7, DvrID: 5, Status: "active", RecordingEnabled: true}, nil
 }
@@ -93,6 +98,24 @@ func (e *engineFake) DownloadReplay(_ context.Context, _ requestcontext.RequestC
 }
 func claimed() repo.PeriodRun {
 	return repo.PeriodRun{Acquired: true, ReplayProofSupported: true, ReplayProvenUnstarted: true, ReplayStatus: "pending", ReplayFilePath: "replays/33.dav", PeriodRecording: periodrecording.PeriodRecording{ID: 11, DvrID: 5, CameraID: 7, ReplaySessionID: 33, Status: "processing", StartTime: time.Now(), EndTime: time.Now().Add(time.Minute)}}
+}
+
+func TestAutoRecoveryCapacityRequiresExplicitRejection(t *testing.T) {
+	for _, failure := range []error{nil, context.DeadlineExceeded} {
+		item := claimed()
+		item.AutoRecoveryChannel = new(uint32)
+		runs := &runFake{item: item, finishOK: true}
+		engine := &engineFake{err: failure, message: "replay_capacity_reached"}
+		uc := RunReleasedPeriodRecordings{Runs: runs, Catalog: catalogFake{}, Engine: engine}
+		err := uc.ExecuteByID(t.Context(), item.ID)
+		if !errors.Is(err, failure) || len(runs.marks) != 2 {
+			t.Fatal(runs.marks, err)
+		}
+		rearmed := runs.marks[1] == "engine_rejected_before_start: replay_capacity_reached"
+		if rearmed != (failure == nil) {
+			t.Fatal(runs.marks)
+		}
+	}
 }
 
 func TestRetryAfterAmbiguousEngineResultReusesReplay(t *testing.T) {
@@ -200,6 +223,49 @@ func TestCatalogRejectionUsesProofOfNoDispatch(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestAutoRecoveryChannelSnapshotPreventsDispatchToChangedCamera(t *testing.T) {
+	channelA := uint32(0) // Channel zero is a valid snapshot, not an absent value.
+	item := claimed()
+	item.AutoRecoveryChannel = &channelA
+	camera := runtimeentity.Camera{ID: 7, DvrID: 5, Channel: 1, Status: "active", RecordingEnabled: true}
+	runs := &runFake{item: item, finishOK: true}
+	engine := &engineFake{accepted: true}
+	engine.onDownload = func() {
+		if camera.Channel == channelA {
+			t.Fatal("worker dispatched the stale channel after camera returned to channel A")
+		}
+	}
+	catalog := catalogFake{camera: &camera, afterCameraRead: func() { camera.Channel = channelA }}
+	uc := RunReleasedPeriodRecordings{Runs: runs, Catalog: catalog, Engine: engine}
+
+	if err := uc.ExecuteByID(context.Background(), 11); err != nil {
+		t.Fatal(err)
+	}
+	if len(engine.inputs) != 0 {
+		t.Fatalf("engine received replay on changed channel: %+v", engine.inputs)
+	}
+	if len(runs.finishes) != 1 || !runs.finishes[0] || len(runs.messages) != 1 || runs.messages[0] != "camera_not_recordable" {
+		t.Fatalf("changed camera was not finalized as unrecordable: finishes=%v messages=%v", runs.finishes, runs.messages)
+	}
+}
+
+func TestAutoRecoveryChannelSnapshotAcceptsMatchingZeroChannel(t *testing.T) {
+	channelZero := uint32(0)
+	item := claimed()
+	item.AutoRecoveryChannel = &channelZero
+	camera := runtimeentity.Camera{ID: 7, DvrID: 5, Channel: 0, Status: "active", RecordingEnabled: true}
+	runs := &runFake{item: item, finishOK: true}
+	engine := &engineFake{accepted: true}
+	uc := RunReleasedPeriodRecordings{Runs: runs, Catalog: catalogFake{camera: &camera}, Engine: engine}
+
+	if err := uc.ExecuteByID(context.Background(), 11); err != nil {
+		t.Fatal(err)
+	}
+	if len(engine.inputs) != 1 || engine.inputs[0].Channel != 0 {
+		t.Fatalf("matching zero channel was rejected or changed: %+v", engine.inputs)
 	}
 }
 

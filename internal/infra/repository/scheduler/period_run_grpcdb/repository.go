@@ -51,9 +51,15 @@ func (r *Repository) ClaimPeriodRun(ctx context.Context, rctx requestcontext.Req
 	if err != nil {
 		return schedulerrepo.PeriodRun{}, grpcdbshared.MapGRPCError(err)
 	}
+	var autoRecoveryChannel *uint32
+	if out.AutoRecoveryChannel != nil {
+		channel := *out.AutoRecoveryChannel
+		autoRecoveryChannel = &channel
+	}
 	return schedulerrepo.PeriodRun{
 		Acquired: out.GetAcquired(), ReplayFilePath: out.GetReplayFilePath(), ReplayStatus: out.GetReplayStatus(),
 		ReplayProofSupported: out.ReplayProvenUnstarted != nil, ReplayProvenUnstarted: out.GetReplayProvenUnstarted(),
+		AutoRecoveryChannel: autoRecoveryChannel,
 		PeriodRecording: periodrecording.PeriodRecording{ID: out.GetPeriodRecordingId(), DvrID: out.GetDvrId(), CameraID: out.GetCameraId(), UserID: out.GetUserId(),
 			StartTime: grpcdbshared.TsToTime(out.GetStartTime()), EndTime: grpcdbshared.TsToTime(out.GetEndTime()), ReleaseAt: grpcdbshared.TsToTime(out.GetReleaseAt()),
 			Status: out.GetPeriodStatus(), ReplaySessionID: out.GetReplaySessionId()},

@@ -41,13 +41,17 @@ func encodePayload(candidate conversioncandidate.Candidate, now time.Time) ([]by
 	if candidate.TargetFilePath == "" {
 		return nil, fmt.Errorf("target_file_path is required")
 	}
+	target, err := candidate.JobTargetFilePath()
+	if err != nil {
+		return nil, err
+	}
 
 	payload := conversionJobPayload{
 		JobID:           uuid.NewString(),
 		MediaType:       candidate.MediaType,
 		MediaID:         candidate.MediaID,
 		SourceFilePath:  candidate.SourceFilePath,
-		TargetFilePath:  candidate.TargetFilePath,
+		TargetFilePath:  target,
 		SourceFrameRate: candidate.SourceFrameRate,
 		RequestedAt:     now.UTC().Format(time.RFC3339),
 	}

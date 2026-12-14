@@ -14,8 +14,8 @@ func TestEncodePayload_EncodesCandidate(t *testing.T) {
 	payload, err := encodePayload(conversioncandidate.Candidate{
 		MediaType:       conversioncandidate.MediaTypeRecording,
 		MediaID:         7,
-		SourceFilePath:  "/tmp/input.raw",
-		TargetFilePath:  "/tmp/output.mp4",
+		SourceFilePath:  "recordings/input.dav",
+		TargetFilePath:  "recordings/input.mp4",
 		SourceFrameRate: "12000/1001",
 	}, now)
 	if err != nil {
@@ -34,6 +34,63 @@ func TestEncodePayload_EncodesCandidate(t *testing.T) {
 	}
 	if decoded.SourceFrameRate != "12000/1001" {
 		t.Fatalf("SourceFrameRate = %q", decoded.SourceFrameRate)
+	}
+	if decoded.SourceFilePath != "recordings/input.dav" || decoded.TargetFilePath != "recordings/input.mp4" {
+		t.Fatalf("unexpected conversion paths: %+v", decoded)
+	}
+}
+
+func TestEncodePayloadCompletedCleanupPublishesLogicalTarget(t *testing.T) {
+	for _, tc := range []struct {
+		kind, source, stored, target string
+		generation                   uint64
+	}{
+		{"recording", "recordings/a.dav", "recordings/.conversion/4/a.mp4", "recordings/a.mp4", 4},
+		{"replay", "replays/2026/12/a.DAV", "replays/2026/12/.conversion/12/a.mp4", "replays/2026/12/a.mp4", 12},
+		{"recording", "old.dav", "old.mp4", "old.mp4", 0},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			job, err := conversioncandidate.New(tc.kind, 7, tc.source, tc.stored)
+			if err != nil {
+				t.Fatal(err)
+			}
+			job.ConversionStatus, job.ConversionGeneration, job.SourceFrameRate = "completed", tc.generation, "12/1"
+			body, err := encodePayload(job, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got conversionJobPayload
+			if err := json.Unmarshal(body, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.TargetFilePath != tc.target || got.SourceFilePath != tc.source ||
+				got.MediaID != 7 || got.MediaType != tc.kind || got.SourceFrameRate != "12/1" {
+				t.Fatalf("unexpected cleanup payload: %+v", got)
+			}
+		})
+	}
+}
+
+func TestEncodePayloadRejectsMismatchedConversionTargets(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, target string
+	}{
+		{"unrelated target", "completed", "replays/another.mp4"},
+		{"other generation", "completed", "replays/.conversion/3/a.mp4"},
+		{"other directory", "completed", "elsewhere/.conversion/4/a.mp4"},
+		{"other filename", "completed", "replays/.conversion/4/b.mp4"},
+		{"unexpected versioned target", "queued", "replays/.conversion/4/a.mp4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := encodePayload(conversioncandidate.Candidate{
+				MediaType: conversioncandidate.MediaTypeReplay, MediaID: 7,
+				SourceFilePath: "replays/a.dav", TargetFilePath: tc.target,
+				ConversionStatus: tc.status, ConversionGeneration: 4,
+			}, time.Now())
+			if err == nil || body != nil {
+				t.Fatalf("published unexpected target: %s", body)
+			}
+		})
 	}
 }
 

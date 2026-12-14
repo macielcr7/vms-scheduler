@@ -12,6 +12,7 @@ import (
 )
 
 type fakeSystemClient struct {
+	systempb.VmsDatabaseSystemServiceClient
 	upsertReq *systempb.UpsertSystemAlertRequest
 	upsertErr error
 }
@@ -161,4 +162,16 @@ func TestToProtoSeverity_MapsKnownValues(t *testing.T) {
 	if got := toProtoSeverity(systemrepo.AlertSeverity("unknown")); got != systempb.SystemAlertSeverity_SYSTEM_ALERT_SEVERITY_UNSPECIFIED {
 		t.Fatalf("toProtoSeverity() = %v", got)
 	}
+}
+
+func (f *fakeSystemClient) ReportDeviceConnectivity(context.Context, *systempb.ReportDeviceConnectivityRequest, ...grpc.CallOption) (*systempb.ReportDeviceConnectivityResponse, error) {
+	return &systempb.ReportDeviceConnectivityResponse{}, nil
+}
+
+func (f *fakeSystemClient) ReportDeviceStorage(context.Context, *systempb.ReportDeviceStorageRequest, ...grpc.CallOption) (*systempb.ReportDeviceStorageResponse, error) {
+	return &systempb.ReportDeviceStorageResponse{}, nil
+}
+
+func (f *fakeSystemClient) ReportDeviceVideoQuality(context.Context, *systempb.ReportDeviceConnectivityRequest, ...grpc.CallOption) (*systempb.ReportDeviceConnectivityResponse, error) {
+	return &systempb.ReportDeviceConnectivityResponse{}, nil
 }

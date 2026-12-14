@@ -11,6 +11,7 @@ import (
 )
 
 type systemClientStub struct {
+	systempb.VmsDatabaseSystemServiceClient
 	values map[string]string
 	err    error
 }
@@ -107,3 +108,15 @@ func TestEngineDrainProviderUsesDynamicOverlay(t *testing.T) {
 }
 
 var _ systempb.VmsDatabaseSystemServiceClient = systemClientStub{}
+
+func (s systemClientStub) ReportDeviceConnectivity(context.Context, *systempb.ReportDeviceConnectivityRequest, ...grpc.CallOption) (*systempb.ReportDeviceConnectivityResponse, error) {
+	return &systempb.ReportDeviceConnectivityResponse{}, nil
+}
+
+func (s systemClientStub) ReportDeviceStorage(context.Context, *systempb.ReportDeviceStorageRequest, ...grpc.CallOption) (*systempb.ReportDeviceStorageResponse, error) {
+	return &systempb.ReportDeviceStorageResponse{}, nil
+}
+
+func (s systemClientStub) ReportDeviceVideoQuality(context.Context, *systempb.ReportDeviceConnectivityRequest, ...grpc.CallOption) (*systempb.ReportDeviceConnectivityResponse, error) {
+	return &systempb.ReportDeviceConnectivityResponse{}, nil
+}

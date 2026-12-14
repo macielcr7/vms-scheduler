@@ -59,6 +59,10 @@ func (f *fakeEngineServiceClient) StartRecord(_ context.Context, in *enginepb.St
 	return f.startRecordResp, f.startRecordErr
 }
 
+func (f *fakeEngineServiceClient) StartRecordContinuation(context.Context, *enginepb.StartRecordContinuationRequest, ...grpc.CallOption) (*enginepb.StartRecordContinuationResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "unexpected StartRecordContinuation call")
+}
+
 func (f *fakeEngineServiceClient) StopRecord(context.Context, *enginepb.StopRecordRequest, ...grpc.CallOption) (*enginepb.StopRecordResponse, error) {
 	return nil, nil
 }
@@ -66,6 +70,10 @@ func (f *fakeEngineServiceClient) StopRecord(context.Context, *enginepb.StopReco
 func (f *fakeEngineServiceClient) DownloadReplay(_ context.Context, in *enginepb.DownloadReplayRequest, _ ...grpc.CallOption) (*enginepb.DownloadReplayResponse, error) {
 	f.downloadReq = in
 	return f.downloadResp, f.downloadErr
+}
+
+func (f *fakeEngineServiceClient) DownloadReplayAttempt(context.Context, *enginepb.DownloadReplayAttemptRequest, ...grpc.CallOption) (*enginepb.DownloadReplayAttemptResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "unexpected DownloadReplayAttempt call")
 }
 
 func TestClient_DownloadReplayRaw_MapsRequestAndResponse(t *testing.T) {

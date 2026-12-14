@@ -14,6 +14,7 @@ type PeriodRun struct {
 	ReplayProvenUnstarted bool
 	ReplayFilePath        string
 	ReplayStatus          string
+	AutoRecoveryChannel   *uint32
 }
 
 type DuePeriodRuns struct {
