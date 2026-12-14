@@ -153,20 +153,31 @@ func TestSchedulerRecoverySmoke(t *testing.T) {
 		t.Fatalf("another owner acquired a live reservation: %v, %v", busy.GetStatus(), err)
 	}
 
-	queuedID := createRecoverySmokePeriod(t, media, rctx, dvrID, cameraID)
+	// Each recovery path needs its own interval. The database reuses the
+	// existing request for the same DVR, camera and interval.
+	due := start.Add(-time.Minute)
+	queuedStart := start.Add(-2 * time.Hour)
+	queuedID := createRecoverySmokePeriod(t, media, rctx, dvrID, cameraID, queuedStart, due)
+	if duplicate := createRecoverySmokePeriod(t, media, rctx, dvrID, cameraID, queuedStart, due); duplicate != queuedID {
+		t.Fatalf("duplicate request created another period: got %d want %d", duplicate, queuedID)
+	}
 	changeRecoverySmokePeriod(t, media, rctx, queuedID, mediapb.PeriodRecordingStatus_PERIOD_RECORDING_STATUS_SCHEDULED, nil)
 
-	orphanID := createRecoverySmokePeriod(t, media, rctx, dvrID, cameraID)
+	orphanStart := start.Add(-time.Hour)
+	orphanID := createRecoverySmokePeriod(t, media, rctx, dvrID, cameraID, orphanStart, due)
+	if orphanID == queuedID {
+		t.Fatal("distinct recovery intervals share a period ID")
+	}
 	orphanReplay, err := media.CreateReplaySession(ctx, &mediapb.CreateReplaySessionRequest{
 		Context: rctx, DvrId: dvrID, CameraId: cameraID,
-		StartTime: timestamppb.New(start.Add(-time.Hour)), EndTime: timestamppb.New(start.Add(-50 * time.Minute)),
+		StartTime: timestamppb.New(orphanStart), EndTime: timestamppb.New(orphanStart.Add(10 * time.Minute)),
 	})
 	if err != nil || orphanReplay.GetReplaySession().GetId() == 0 {
 		t.Fatalf("fixture for previously linked replay: %v", err)
 	}
 	orphanReplayID := orphanReplay.GetReplaySession().GetId()
 	changeRecoverySmokePeriod(t, media, rctx, orphanID, mediapb.PeriodRecordingStatus_PERIOD_RECORDING_STATUS_PROCESSING, &orphanReplayID)
-	invalidID := createRecoverySmokePeriod(t, media, rctx, dvrID, disabled.GetCamera().GetId())
+	invalidID := createRecoverySmokePeriod(t, media, rctx, dvrID, disabled.GetCamera().GetId(), queuedStart, due)
 
 	stopFirst := startRecoverySmokeScheduler(t, cfg)
 	stopSecond := startRecoverySmokeScheduler(t, cfg)
@@ -215,7 +226,7 @@ func TestSchedulerRecoverySmoke(t *testing.T) {
 	cfg.PeriodRecordingSchedule = "@every 24h"
 	cfg.DueScanSchedule = "@every 24h"
 	stopRabbit := startRecoverySmokeScheduler(t, cfg)
-	messageID := createRecoverySmokePeriod(t, media, rctx, dvrID, cameraID)
+	messageID := createRecoverySmokePeriod(t, media, rctx, dvrID, cameraID, start.Add(-3*time.Hour), due)
 	broker := publishRecoverySmokeDeliveries(t, rabbitURL, messageID)
 	replayID := waitRecoverySmokePeriod(t, media, rctx, messageID)
 	waitRecoverySmoke(t, "release queue drains", 10*time.Second, func(context.Context) bool {
@@ -286,10 +297,13 @@ func TestSchedulerInvertedPeriodDeadlinesSmoke(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	farAt := time.Now().UTC().Truncate(time.Second).Add(2 * time.Minute)
-	nearAt := time.Now().UTC().Truncate(time.Second).Add(6 * time.Second)
-	farID := createRecoverySmokePeriodAt(t, media, rctx, dvrID, cameraID, farAt)
-	nearID := createRecoverySmokePeriodAt(t, media, rctx, dvrID, cameraID, nearAt)
+	now := time.Now().UTC().Truncate(time.Second)
+	farAt, nearAt := now.Add(2*time.Minute), now.Add(6*time.Second)
+	farID := createRecoverySmokePeriod(t, media, rctx, dvrID, cameraID, now.Add(-2*time.Hour), farAt)
+	nearID := createRecoverySmokePeriod(t, media, rctx, dvrID, cameraID, now.Add(-time.Hour), nearAt)
+	if farID == nearID {
+		t.Fatal("inverted deadlines require two distinct period requests")
+	}
 	for _, item := range []struct {
 		id        uint64
 		releaseAt *time.Time
@@ -432,22 +446,15 @@ func createRecoverySmokeSchedule(t *testing.T, media mediapb.VmsDatabaseMediaSer
 	return id
 }
 
-func createRecoverySmokePeriod(t *testing.T, media mediapb.VmsDatabaseMediaServiceClient, rctx *commonpb.RequestContext, dvrID, cameraID uint64) uint64 {
+func createRecoverySmokePeriod(t *testing.T, media mediapb.VmsDatabaseMediaServiceClient, rctx *commonpb.RequestContext, dvrID, cameraID uint64, start, releaseAt time.Time) uint64 {
 	t.Helper()
-	now := time.Now().UTC().Truncate(time.Second)
-	return createRecoverySmokePeriodAt(t, media, rctx, dvrID, cameraID, now.Add(-time.Minute))
-}
-
-func createRecoverySmokePeriodAt(t *testing.T, media mediapb.VmsDatabaseMediaServiceClient, rctx *commonpb.RequestContext, dvrID, cameraID uint64, releaseAt time.Time) uint64 {
-	t.Helper()
-	now := time.Now().UTC().Truncate(time.Second)
 	reply, err := media.CreatePeriodRecording(t.Context(), &mediapb.CreatePeriodRecordingRequest{
 		Context: rctx, DvrId: dvrID, CameraId: cameraID,
-		StartTime: timestamppb.New(now.Add(-time.Hour)), EndTime: timestamppb.New(now.Add(-50 * time.Minute)),
+		StartTime: timestamppb.New(start), EndTime: timestamppb.New(start.Add(10 * time.Minute)),
 		ReleaseAt: timestamppb.New(releaseAt),
 	})
 	if err != nil || reply.GetPeriodRecording().GetId() == 0 {
-		t.Fatalf("create a period request already due: %v", err)
+		t.Fatalf("create a period request: %v", err)
 	}
 	return reply.GetPeriodRecording().GetId()
 }

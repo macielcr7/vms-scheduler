@@ -1,12 +1,14 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	systemrepo "github.com/macielcr7/vms-scheduler/internal/domain/repository/system"
 	schedulersvc "github.com/macielcr7/vms-scheduler/internal/domain/service/scheduler"
 )
 
@@ -58,6 +60,12 @@ type Config struct {
 	ReconcileSchedule            string
 	PeriodRecordingEnabled       bool
 	PeriodRecordingSchedule      string
+	CoverageEnabled              bool
+	CoverageSchedule             string
+	CoverageGraceSeconds         uint32
+	AutoRecoveryLimit            uint32
+	AutoRecoveryMaxSeconds       uint32
+	AutoRecoveryCameraIDs        []uint64
 	CleanupSchedule              string
 	RebalanceAnalysisSchedule    string
 	CoordinationMode             string
@@ -71,8 +79,9 @@ type Config struct {
 }
 
 func Load() (Config, error) {
-	if strings.TrimSpace(os.Getenv("RABBITMQ_URL")) == "" {
-		return Config{}, fmt.Errorf("RABBITMQ_URL is required")
+	autoRecoveryLimit, autoRecoveryMaxSeconds, autoRecoveryCameraIDs, err := loadRecordingAutoRecoveryConfig()
+	if err != nil {
+		return Config{}, err
 	}
 
 	return Config{
@@ -95,7 +104,7 @@ func Load() (Config, error) {
 		EngineDiscoveryResync:        envDuration("ENGINE_DISCOVERY_RESYNC_SECONDS", 1800*time.Second),
 		EngineRoutingRetryMax:        envInt("ENGINE_ROUTING_RETRY_MAX", 1),
 		ObjectStorageCleanupEnabled:  envBool("SCHEDULER_OBJECT_STORAGE_CLEANUP_ENABLED", false),
-		RabbitMQURL:                  envString("RABBITMQ_URL", ""),
+		RabbitMQURL:                  envString("RABBITMQ_URL", "amqp://guest:guest@rabbitmq:5672/"),
 		RabbitMQReconnectDelay:       envDuration("RABBITMQ_RECONNECT_DELAY", 2*time.Second),
 		RabbitMQDialTimeout:          envDuration("RABBITMQ_DIAL_TIMEOUT", 5*time.Second),
 		RabbitMQWriteTimeout:         envDuration("RABBITMQ_WRITE_TIMEOUT", 5*time.Second),
@@ -120,6 +129,12 @@ func Load() (Config, error) {
 		ReconcileSchedule:            envString("SCHEDULER_RECONCILE_SCHEDULE", "@every 5m"),
 		PeriodRecordingEnabled:       envBool("SCHEDULER_PERIOD_RECORDING_ENABLED", true),
 		PeriodRecordingSchedule:      envString("SCHEDULER_PERIOD_RECORDING_SCHEDULE", "@every 30s"),
+		CoverageEnabled:              envBool("SCHEDULER_RECORDING_COVERAGE_ENABLED", true),
+		CoverageSchedule:             envString("SCHEDULER_RECORDING_COVERAGE_SCHEDULE", "@every 1m"),
+		CoverageGraceSeconds:         uint32(min(3600, max(30, envInt("SCHEDULER_RECORDING_COVERAGE_GRACE_SECONDS", 120)))),
+		AutoRecoveryLimit:            autoRecoveryLimit,
+		AutoRecoveryMaxSeconds:       autoRecoveryMaxSeconds,
+		AutoRecoveryCameraIDs:        autoRecoveryCameraIDs,
 		CleanupSchedule:              envString("SCHEDULER_CLEANUP_SCHEDULE", "0 0 2 * * *"),
 		RebalanceAnalysisSchedule:    envString("SCHEDULER_REBALANCE_ANALYSIS_SCHEDULE", "@every 2m"),
 		CoordinationMode:             envString("SCHEDULER_COORDINATION_MODE", "standalone"),
@@ -131,6 +146,65 @@ func Load() (Config, error) {
 		RebalanceMinimumActiveLeases: envInt("SCHEDULER_REBALANCE_MIN_ACTIVE_LEASES", 8),
 		RebalanceMinimumSkew:         envInt("SCHEDULER_REBALANCE_MIN_SKEW", 3),
 	}, nil
+}
+
+func loadRecordingAutoRecoveryConfig() (uint32, uint32, []uint64, error) {
+	limit, err := envUintStrict("SCHEDULER_RECORDING_AUTO_RECOVERY_LIMIT", 0)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+
+	maxSeconds, err := envUintStrict("SCHEDULER_RECORDING_AUTO_RECOVERY_MAX_SECONDS", 900)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+
+	cameraIDs, err := envUint64ListStrict("SCHEDULER_RECORDING_AUTO_RECOVERY_CAMERA_IDS")
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	options := systemrepo.RecordingCoverageRecoveryOptions{Limit: limit, MaxSeconds: maxSeconds, CameraIDs: cameraIDs}
+	if err := options.Validate(); err != nil {
+		return 0, 0, nil, fmt.Errorf("invalid recording auto recovery configuration: %w", err)
+	}
+	return limit, maxSeconds, cameraIDs, nil
+}
+
+func envUintStrict(key string, def uint32) (uint32, error) {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def, nil
+	}
+	i, err := strconv.ParseUint(v, 10, 32)
+	if err != nil {
+		return 0, errors.New(key + " must be an unsigned integer")
+	}
+	return uint32(i), nil
+}
+
+func envUint64ListStrict(key string) ([]uint64, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return nil, nil
+	}
+	ids := make([]uint64, 0)
+	seen := make(map[uint64]struct{})
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return nil, errors.New(key + " must not contain empty IDs")
+		}
+		id, err := strconv.ParseUint(part, 10, 64)
+		if err != nil || id == 0 {
+			return nil, errors.New(key + " must contain only positive integer IDs")
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	return ids, nil
 }
 
 func envString(key, def string) string {

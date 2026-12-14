@@ -31,6 +31,10 @@ func (f *fakeIdempotencyClient) AcquireIdempotencyKey(_ context.Context, in *ide
 	return f.acquireResp, f.acquireErr
 }
 
+func (f *fakeIdempotencyClient) BeginIdempotencyExecution(context.Context, *idempotencypb.BeginIdempotencyExecutionRequest, ...grpc.CallOption) (*idempotencypb.BeginIdempotencyExecutionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "unexpected BeginIdempotencyExecution call")
+}
+
 func (f *fakeIdempotencyClient) CompleteIdempotencyKey(_ context.Context, in *idempotencypb.CompleteIdempotencyKeyRequest, _ ...grpc.CallOption) (*idempotencypb.CompleteIdempotencyKeyResponse, error) {
 	f.completeReq = in
 	return &idempotencypb.CompleteIdempotencyKeyResponse{}, f.completeErr

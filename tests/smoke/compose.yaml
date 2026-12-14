@@ -38,7 +38,7 @@ services:
 
   migrate:
     build:
-      context: ${VMS_DATABASE_BUILD_CONTEXT:-https://github.com/macielcr7/vms-database.git#v0.2.0}
+      context: ${VMS_DATABASE_BUILD_CONTEXT:-https://github.com/macielcr7/vms-database.git#v0.3.0}
       dockerfile: Dockerfile.migrate
     depends_on:
       mysql:
@@ -50,7 +50,7 @@ services:
 
   database:
     build:
-      context: ${VMS_DATABASE_BUILD_CONTEXT:-https://github.com/macielcr7/vms-database.git#v0.2.0}
+      context: ${VMS_DATABASE_BUILD_CONTEXT:-https://github.com/macielcr7/vms-database.git#v0.3.0}
       target: runtime
     environment:
       MYSQL_DSN: scheduler_smoke:${SMOKE_DATABASE_PASSWORD:?required}@tcp(mysql:3306)/scheduler_smoke?parseTime=true

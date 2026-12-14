@@ -149,7 +149,8 @@ func (u RunReleasedPeriodRecordings) executeByID(ctx context.Context, id uint64)
 	if err != nil {
 		return RunOutput{Failed: 1}, err
 	}
-	if (camera.DvrID != 0 && camera.DvrID != item.DvrID) || camera.Status != "active" || !camera.RecordingEnabled {
+	channelChanged := item.AutoRecoveryChannel != nil && camera.Channel != *item.AutoRecoveryChannel
+	if (camera.DvrID != 0 && camera.DvrID != item.DvrID) || camera.Status != "active" || !camera.RecordingEnabled || channelChanged {
 		if item.ReplayProvenUnstarted {
 			return finish(true, "camera_not_recordable")
 		}
@@ -173,6 +174,14 @@ func (u RunReleasedPeriodRecordings) executeByID(ctx context.Context, id uint64)
 		return RunOutput{Failed: 1}, err
 	}
 	if !accepted {
+		// The Engine rejects capacity before opening the SDK or creating
+		// files. Only this explicit response can safely rearm the same ID.
+		if item.AutoRecoveryChannel != nil && item.ReplayProvenUnstarted && replayID == item.ReplaySessionID && message == "replay_capacity_reached" {
+			if err := markAttempt("engine_rejected_before_start: replay_capacity_reached"); err != nil {
+				return RunOutput{Failed: 1}, err
+			}
+			return RunOutput{Processed: 1, Skipped: 1}, nil
+		}
 		reason := "engine_attempt_uncertain: engine_rejected"
 		if message == "replay_transition_in_progress" || message == "media_finalization_in_progress" {
 			reason = "engine_attempt_uncertain: " + message

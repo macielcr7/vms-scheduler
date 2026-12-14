@@ -23,3 +23,17 @@ func TestNew_ValidatesInput(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestJobTargetFilePathRejectsInvalidSourcesAndUnclaimedGeneration(t *testing.T) {
+	for _, tc := range []struct{ source, target string }{
+		{"../outside.dav", "../outside.mp4"},
+		{"/absolute.dav", "/absolute.mp4"},
+		{"input.raw", "input.mp4"},
+		{"a.dav", ".conversion/0/a.mp4"},
+	} {
+		c := Candidate{SourceFilePath: tc.source, TargetFilePath: tc.target, ConversionStatus: "completed"}
+		if target, err := c.JobTargetFilePath(); err == nil || target != "" {
+			t.Errorf("unexpected publication for %+v: target %q, err %v", c, target, err)
+		}
+	}
+}

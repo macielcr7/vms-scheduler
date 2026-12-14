@@ -19,6 +19,7 @@ import (
 	usecaseenginerebalance "github.com/macielcr7/vms-scheduler/internal/application/usecase/scheduler/engine_rebalance"
 	usecaseperiodrecording "github.com/macielcr7/vms-scheduler/internal/application/usecase/scheduler/period_recording"
 	usecaseperiodrecordingenqueue "github.com/macielcr7/vms-scheduler/internal/application/usecase/scheduler/period_recording_enqueue"
+	usecasecoverage "github.com/macielcr7/vms-scheduler/internal/application/usecase/scheduler/recording_coverage"
 	usecaserunrecordingschedule "github.com/macielcr7/vms-scheduler/internal/application/usecase/scheduler/recording_schedule"
 	usecaseretentioncleanup "github.com/macielcr7/vms-scheduler/internal/application/usecase/scheduler/retention_cleanup"
 	"github.com/macielcr7/vms-scheduler/internal/config"
@@ -148,6 +149,11 @@ func Run(ctx context.Context, cfg config.Config) error {
 		Catalog:   catalogRepo,
 		Snapshots: deviceHealthSnapshotRepo,
 	}
+	runCoverage := usecasecoverage.RunRecordingCoverage{
+		Coverage: alertRepo, BatchLimit: cfg.JobBatchLimit, GraceSeconds: cfg.CoverageGraceSeconds,
+		AutoRecoveryLimit: cfg.AutoRecoveryLimit, AutoRecoveryMaxSeconds: cfg.AutoRecoveryMaxSeconds,
+		AutoRecoveryCameraIDs: cfg.AutoRecoveryCameraIDs,
+	}
 	runCleanup := usecaseretentioncleanup.RunRetentionCleanup{
 		System:      systemRepo,
 		Media:       mediaRepo,
@@ -193,7 +199,7 @@ func Run(ctx context.Context, cfg config.Config) error {
 	}
 	readiness := appshared.NewReadinessService(cfg.DepsTimeout, readinessDeps...)
 	handler := otelhttp.NewHandler(httpapi.NewRouter(readiness, metricsRegistry.Handler()), "vms-scheduler-http")
-	jobs := buildCronJobs(cfg, logger, runDueSchedules, runDeviceHealthSnapshots, runPendingPeriodRecordings, runPeriodRecordings, runReconcile, runCleanup, runEngineRebalance, metricsRegistry)
+	jobs := buildCronJobs(cfg, logger, runDueSchedules, runDeviceHealthSnapshots, runPendingPeriodRecordings, runPeriodRecordings, runReconcile, runCleanup, runEngineRebalance, runCoverage, metricsRegistry)
 	jobRuntimes, err := buildJobRuntimes(cfg, logger, metricsRegistry, jobs)
 	if err != nil {
 		return err
@@ -222,8 +228,14 @@ func buildCronJobs(
 	runReconcile usecaseconversionreconcile.RunConversionReconcile,
 	runCleanup usecaseretentioncleanup.RunRetentionCleanup,
 	runEngineRebalance usecaseenginerebalance.RunEngineRebalanceAnalysis,
+	runCoverage usecasecoverage.RunRecordingCoverage,
 	metrics *prometheusmetrics.Registry,
 ) []cronruntime.Job {
+	if !cfg.PeriodRecordingEnabled {
+		runCoverage.AutoRecoveryLimit = 0
+		runCoverage.AutoRecoveryMaxSeconds = 0
+		runCoverage.AutoRecoveryCameraIDs = nil
+	}
 	recordItems := func(job string, scanned int) {
 		if metrics != nil {
 			metrics.RecordJobItems(job, scanned)
@@ -235,7 +247,7 @@ func buildCronJobs(
 			metrics.SetQueueAge(queue, time.Duration(min(seconds, capSeconds))*time.Second)
 		}
 	}
-	return []cronruntime.Job{
+	jobs := []cronruntime.Job{
 		{
 			Name:     "due-schedules",
 			Schedule: cfg.DueScanSchedule,
@@ -372,6 +384,28 @@ func buildCronJobs(
 			},
 		},
 	}
+	if cfg.CoverageEnabled {
+		jobs = append(jobs, cronruntime.Job{
+			Name:          "recording-coverage",
+			Schedule:      cfg.CoverageSchedule,
+			OverlapPolicy: cronruntime.OverlapPolicySkip,
+			Run: func(jobCtx context.Context) error {
+				output, err := runCoverage.Execute(jobCtx)
+				if err != nil {
+					return err
+				}
+				recordItems("recording-coverage", int(output.Checked))
+				logger.Info("recording coverage reconciliation finished",
+					"checked", output.Checked, "opened", output.Opened,
+					"resolved", output.Resolved, "deferred", output.Deferred,
+					"recovery_requested", output.RecoveryRequested,
+					"recovery_deferred", output.RecoveryDeferred,
+				)
+				return nil
+			},
+		})
+	}
+	return jobs
 }
 
 func buildEngineDependency(cfg config.Config, directory routingservice.EngineDirectory) appshared.DependencyChecker {
